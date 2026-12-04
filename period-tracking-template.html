@@ -1,0 +1,2100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<!-- viewport-fit=cover lets us read env(safe-area-inset-*) on notched phones -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Period Tracking</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700&display=swap" rel="stylesheet">
+<!--
+  =====================================================================
+  Cogniss External Template - Period Tracking
+  ---------------------------------------------------------------------
+  Screens (match Figma "Period-Tracking-Template"):
+    01 Welcome  02 Last period  03 Period & cycle length  04 Setup complete
+    05 My cycle (5 dashboard states)  06 Log period  07 Cycle history
+    08 Period logged
+
+  Mode: question-answering (non-linear, by index) + recall of previous
+  QuestionResponses to build history and predictions.
+
+  DATA LABELS (Question "Label" field in Creator - must match exactly):
+    cycle_last_period_start  TEXT_RESPONSE  "YYYY-MM-DD"
+    cycle_period_length      NUMBER_RESPONSE numberResponse (days)
+    cycle_length             NUMBER_RESPONSE numberResponse (days)
+    period_start_date        TEXT_RESPONSE  "YYYY-MM-DD"
+    period_flow_rate         MULTICHOICE    Light / Medium / Heavy / Super Heavy
+    period_notes             TEXT_RESPONSE  text - OPTIONAL (v1.8). "Symptoms/
+                             additional notes" on the Log screen. Sent with
+                             every log (empty text if left blank) so Update
+                             can edit it later. Hidden if the question is
+                             missing.
+    period_logged_length     NUMBER_RESPONSE numberResponse (days) - OPTIONAL (v1.5).
+                             If the activity has no question with this
+                             label, the length control is hidden and logs
+                             use the user's setup period length.
+
+  SUBMISSION RULES (see submitSetup / submitLog):
+    - Setup labels: sent ONCE, when the user taps Save on setup step 2.
+    - Log labels:   sent ONCE per session, when the user taps Log.
+    - Never sent on Back, Next (step 1), swipes, month changes, or close.
+    - QUIT is sent ONCE, when the user taps the header close (X).
+
+  LOGGED PERIOD RULES (v1.3):
+    - The first-time setup date (cycle_last_period_start) counts as an
+      already LOGGED period: shown in history (rate "-"), marked "Logged"
+      on the calendar, used in cycle averages and the dashboard state.
+      Setup still only saves cycle_last_period_start - it never sends
+      period_start_date.
+    - Clashing logs: if two logged periods overlap (starts less than one
+      period length apart), only the most recently SUBMITTED entry is used
+      and the older one is dropped. The setup entry is always treated as
+      the oldest, so any period log that overlaps it replaces it.
+
+  UPDATE CURRENT PERIOD (v1.4):
+    - While a logged period is in progress, the dashboard shows "Update"
+      instead of "Log period". Update edits the EXISTING saved records
+      with REST_REQUEST put on QuestionResponse (start date text, and the
+      flow rate option from the same attempt). It never sends a new
+      QUESTION_RESPONSE, so it doesn't create duplicates.
+    - Entries saved earlier in this session are looked up by question +
+      date first (with retries while the app finishes saving).
+    - Updating to a date that overlaps a DIFFERENT logged period is
+      blocked with an inline message.
+    - v1.6: the Update calendar hides the ovulation phase, and only
+      allows start dates from the day after the PREVIOUS period ends up
+      to today (no lower limit if there is no previous period).
+
+  PERIOD LENGTH PER LOG (v1.5):
+    - Log + Update screens include a "Period length" stepper; the
+      calendar previews the selected days. Saved with the log as
+      period_logged_length (same attempt as period_start_date).
+    - Each entry's own length drives: logged calendar days, History
+      "Length", overlap checks (date RANGES overlap), the "Day N of your
+      period" state, and the average period used for predictions.
+    - Setup entry length = cycle_period_length (editing it via Update
+      edits that record).
+
+  VISUAL STYLE (v1.7):
+    - Component styles match the Figma file exactly (Lato; pill action
+      buttons with Primary / Secondary / Tonal + Clicked / Inactive states;
+      mauve summary + stepper cards; white bordered calendar; 56px flow
+      tiles; striped history table; 80px header with close bottom-right).
+      Icons are the Figma assets (close, calendar symbol, success tick).
+
+  NUMBER RESPONSES (v1.11):
+    - The three length questions are NUMBER_RESPONSE (were SLIDER).
+      Answers are sent as { numberResponse: n, value: n } so the number is
+      stored whichever field the platform keeps; recall reads
+      numberResponse first, then value, then text.
+
+  OVULATION (v1.3):
+    - Shown only as a multi-day OVULATION PHASE window (soft teal days):
+      estimated ovulation - ovulationDaysBefore .. + ovulationDaysAfter.
+      No separate ovulation-day marker or ovulation-day dashboard state.
+    - "About these predictions" is a low-emphasis callout at the bottom of
+      the dashboard.
+
+  JS is written in ES5 (var / function, no arrow functions, no template
+  literals, ASCII only) for older Android WebViews.
+  =====================================================================
+-->
+<style>
+  /* ==================================================================
+     STYLES - matched to Figma "Period-Tracking-Template" (v1.7)
+     Tokens below mirror the Figma variables. Brand tokens (primary,
+     navy, mauve) are overwritten at runtime by applyTheme() from the
+     App's Cogniss theme; tints are derived exactly like Figma's
+     primary/120, /80, /20, /10 scale. Neutral greys are fixed.
+     ================================================================== */
+  :root {
+    /* Brand (themed) */
+    --primary: #613CA8;          /* primary/100-primary */
+    --primary-120: #4E3086;      /* primary/120  - pressed */
+    --primary-80: #8163B9;       /* primary/80   - predicted (log calendar) */
+    --primary-20: #DFD8EE;       /* primary/20   - tonal button */
+    --primary-10: #EFEBF6;       /* primary/10   - tints, predicted fill */
+    --on-primary: #FFFFFF;       /* label on primary (contrast-checked) */
+    --accent-text: #613CA8;      /* primary as text on white (contrast-checked) */
+    --navy: #0A3C64;             /* text/navy-100 = App dark */
+    --header: #0A3C64;           /* App activity header colour */
+    --on-header: #FFFFFF;        /* close/back icon (contrast-checked) */
+    --mauve: #F5F5FB;            /* background/mauve = App light */
+    /* Fixed neutrals (Figma) */
+    --white: #FFFFFF;            /* background/white */
+    --text-100: #505966;         /* text/100  - secondary text */
+    --text-160: #202429;         /* text/160  - strong body text */
+    --text-60: #969BA3;          /* text/60   - inactive label */
+    --border-30: #CACDD1;        /* border/30 + neutral/30 */
+    --border-10: #EDEEF0;        /* border/10 */
+    --cool-grey: #F1F4F7;        /* background/cool-grey - table header */
+    --ovulation: #00A88C;        /* ovulation marker */
+    --ovulation-soft: #D9F2EE;   /* ovulation phase day fill */
+    --error: #B3261E;
+    --success: #1B7F3B;
+    --header-h: 80px;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --dur: 200ms;
+  }
+
+  /* ---- Base (Lato, as in Figma). Text selection + copy disabled. ---- */
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    font-family: 'Lato', 'Helvetica Neue', Arial, sans-serif;
+    font-size: 16px; line-height: 24px; font-weight: 400;
+    color: var(--navy); background: var(--white);
+    overflow-x: hidden; -webkit-text-size-adjust: 100%;
+    -webkit-user-select: none; -moz-user-select: none; -ms-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  body.bg-mauve { background: var(--mauve); }   /* Welcome / confirmation screens */
+  button { font: inherit; color: inherit; }
+  h1, h2, h3, p { margin: 0; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  :focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+  [tabindex="-1"]:focus { outline: none; }
+
+  /* ---- Figma text styles ---- */
+  .t-h1 { font-size: 28px; line-height: 1.2; font-weight: 700; }          /* Text/H1 */
+  .h1, .t-h2 { font-size: 22px; line-height: 24px; font-weight: 700; color: var(--navy); }  /* Text/H2 */
+  .h2 { font-size: 22px; line-height: 24px; font-weight: 700; color: var(--navy); }
+  .t-h4, .field-label { font-size: 16px; line-height: 20px; font-weight: 700; color: var(--navy); }  /* Text/H4 */
+  .t-h5 { font-size: 14px; line-height: 18px; font-weight: 700; }          /* Text/H5 */
+  .body { font-size: 16px; line-height: 24px; color: var(--text-100); }    /* Text/Body-reg */
+  .eyebrow, .small { font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); }  /* Text/Caption */
+
+  /* ---- Activity header: 80px + status bar, close bottom-right ---- */
+  .header {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 20;
+    height: calc(var(--header-h) + var(--safe-top)); padding-top: var(--safe-top);
+    background: var(--header);
+  }
+  .header__btn {
+    position: absolute; right: 12px; bottom: 8px; width: 44px; height: 44px;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; border: 0; border-radius: 22px; color: var(--on-header); cursor: pointer;
+    transition: background-color var(--dur) var(--ease), transform 150ms var(--ease);
+  }
+  .header__btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .header__btn:active { transform: scale(0.92); }
+  .header__btn svg { width: 24px; height: 24px; }
+
+  /* ---- Layout: screen body (24px 16px, gap 20) + bottom actions ---- */
+  .viewport { position: relative; padding-top: calc(var(--header-h) + var(--safe-top)); min-height: 100%; }
+  .screen {
+    width: 100%; max-width: 600px; margin: 0 auto;
+    padding: 24px 16px calc(120px + var(--safe-bottom));
+    display: flex; flex-direction: column; gap: 20px;
+  }
+  .screen--dash { gap: 16px; }
+  .screen--wide { max-width: 1040px; }
+  .screen--center {
+    min-height: calc(100vh - var(--header-h) - var(--safe-top));
+    align-items: center; justify-content: center; text-align: center; padding-left: 28px; padding-right: 28px;
+  }
+  .heading { display: flex; flex-direction: column; gap: 8px; }   /* eyebrow + H2 */
+  .actionbar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 15;
+    background: var(--white); padding: 16px 16px calc(12px + var(--safe-bottom));
+  }
+  .actionbar__row { display: flex; gap: 12px; justify-content: center; align-items: flex-start; max-width: 600px; margin: 0 auto; }
+  .version { text-align: center; font-size: 11px; line-height: 16px; color: #6B6B6B; margin-top: 8px; display: flex; justify-content: center; gap: 10px; align-items: center; }
+  .demo-pill { font-size: 11px; font-weight: 700; border: 1px solid var(--border-30); background: var(--white); color: #444; border-radius: 999px; padding: 2px 10px; cursor: pointer; min-height: 24px; }
+
+  /* ---- Action button (Figma component 2007:155): pill, 48px, hug width,
+          Lato Regular 16/24. Types: primary / secondary / tonal.
+          States: default / clicked (:active) / inactive ([disabled]). ---- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    height: 48px; padding: 0 32px; border-radius: 96px; border: 2px solid transparent;
+    font-size: 16px; line-height: 24px; font-weight: 400; white-space: nowrap;
+    cursor: pointer; text-decoration: none;
+    transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), transform 150ms var(--ease);
+  }
+  .btn--primary { background: var(--primary); color: var(--on-primary); }
+  .btn--primary:active:not([disabled]) { background: var(--primary-120); }
+  .btn--secondary { background: var(--white); color: var(--accent-text); border-color: var(--primary); }
+  .btn--secondary:active:not([disabled]) { background: var(--primary-10); color: var(--primary-120); border-color: var(--primary-120); }
+  .btn--tonal { background: var(--primary-20); color: var(--accent-text); }
+  .btn--tonal:active:not([disabled]) { background: var(--primary-10); color: var(--primary-120); }
+  .btn:active:not([disabled]) { transform: scale(0.98); }
+  .btn[disabled] { background: var(--border-30); color: var(--text-60); border-color: transparent; cursor: not-allowed; }
+  .btn--secondary[disabled] { border-color: var(--border-30); }
+  .btn--done, .btn--done[disabled] { background: var(--primary-10); color: var(--primary-120); cursor: default; }
+  @media (hover: hover) and (pointer: fine) {
+    .btn--primary:hover:not([disabled]) { background: var(--primary-120); }
+    .btn--secondary:hover:not([disabled]), .btn--tonal:hover:not([disabled]) { background: var(--primary-10); }
+  }
+  .btn-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 700ms linear infinite; }
+
+  /* ---- Welcome / confirmation ---- */
+  .hero-icon {   /* Cycle tracking symbol: 152px primary/10 circle */
+    width: 152px; height: 152px; border-radius: 100px; background: var(--primary-10); color: var(--primary-120);
+    display: flex; align-items: center; justify-content: center; overflow: hidden; flex: none;
+  }
+  .hero-icon svg { width: 152px; height: 152px; display: block; }
+  /* Activity icon variant: white circle frame, image clipped to the circle */
+  .hero-icon--image { background: var(--white); padding: 6px; }   /* 6px white ring = the frame */
+  .hero-icon--image img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; display: block; animation: fadeUp 250ms var(--ease) both; }
+  .check-badge { width: 88px; height: 88px; flex: none; animation: pop 300ms var(--ease) both; }
+  .check-badge svg { display: block; }
+  .check-badge path { stroke-dasharray: 40; stroke-dashoffset: 40; animation: draw 300ms 120ms var(--ease) forwards; }
+  .center-copy { max-width: 360px; display: flex; flex-direction: column; gap: 20px; }
+  .center-copy .small { padding-top: 16px; }
+
+  /* ---- Mauve summary card (Next period summary / stats) ---- */
+  .card { background: var(--mauve); border-radius: 8px; padding: 16px; }
+
+  /* ---- Stepper (Period / Cycle length): mauve, 1px border/10 ---- */
+  .stepper { display: flex; align-items: center; gap: 16px; border: 1px solid var(--border-10); }
+  .stepper > div:first-child { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .stepper__label { font-size: 16px; line-height: 20px; font-weight: 700; color: var(--navy); }
+  .stepper__value { font-size: 16px; line-height: 24px; color: var(--text-100); display: inline-block; }
+  .stepper__value.bump { animation: bump 200ms var(--ease); }
+  .stepper__ctrls { display: flex; gap: 16px; }
+  .icon-btn {   /* 36px white circle, Lato Bold 18 primary glyph */
+    position: relative; width: 36px; height: 36px; border-radius: 18px; border: 0; padding: 0;
+    background: var(--white); color: var(--accent-text); font-size: 18px; line-height: 24px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+    transition: transform 150ms var(--ease), background-color 150ms var(--ease), color 150ms var(--ease);
+  }
+  .icon-btn::before { content: ''; position: absolute; top: -4px; right: -4px; bottom: -4px; left: -4px; }  /* 44px tap area */
+  .icon-btn:active:not([disabled]) { transform: scale(0.9); background: var(--primary-10); color: var(--primary-120); }
+  .icon-btn[disabled] { color: var(--text-60); cursor: not-allowed; }
+  @media (hover: hover) and (pointer: fine) { .icon-btn:hover:not([disabled]) { background: var(--primary-10); } }
+
+  /* ---- Calendar: white, 1px border/30, radius 8, padding 12 ---- */
+  .cal { background: var(--white); border: 1px solid var(--border-30); border-radius: 8px; padding: 12px;
+         display: flex; flex-direction: column; gap: 12px; overflow: hidden; touch-action: pan-y; }
+  .cal--compact { gap: 8px; }
+  .cal__head { display: flex; align-items: center; gap: 8px; }
+  .cal__title { flex: 1 1 0; font-size: 16px; line-height: 20px; font-weight: 700; color: var(--navy); }
+  .cal__nav { display: flex; gap: 8px; }
+  .cal__nav button {
+    position: relative; width: 36px; height: 36px; border-radius: 18px; border: 0; padding: 0; background: var(--white);
+    color: var(--accent-text); font-size: 18px; line-height: 24px; font-weight: 700; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: background-color 150ms var(--ease), transform 150ms var(--ease);
+  }
+  .cal--compact .cal__nav button { width: 32px; height: 32px; }
+  .cal__nav button::before { content: ''; position: absolute; top: -4px; right: -4px; bottom: -4px; left: -4px; }
+  .cal__nav button:hover:not([disabled]) { background: var(--primary-10); }
+  .cal__nav button:active:not([disabled]) { transform: scale(0.9); }
+  .cal__nav button[disabled] { color: var(--text-60); cursor: not-allowed; }
+  .cal__grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px 4px; }
+  .cal:not(.cal--compact) .cal__grid { gap: 12px 4px; }
+  .cal__grid.slide-next { animation: slideInRight 220ms var(--ease); }
+  .cal__grid.slide-prev { animation: slideInLeft 220ms var(--ease); }
+  .cal__dow { text-align: center; font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); }
+  /* Day cell: 40px / radius 6 / Body 16 (select calendars); compact = 32px / radius 5 / Caption 14 */
+  .day {
+    position: relative; height: 40px; border-radius: 6px; border: 0; padding: 0; background: var(--white);
+    font-size: 16px; line-height: 24px; color: var(--navy); cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: background-color 150ms var(--ease), transform 150ms var(--ease);
+  }
+  .cal--compact .day { height: 32px; border-radius: 5px; font-size: 14px; line-height: 20px; letter-spacing: 0.14px; }
+  .day::before { content: ''; position: absolute; top: -4px; right: 0; bottom: -4px; left: 0; }   /* >=40px tap area */
+  .day:active:not([disabled]) { transform: scale(0.92); }
+  @media (hover: hover) and (pointer: fine) { .day:hover:not([disabled]):not(.is-logged):not(.is-selected) { background: var(--primary-10); } }
+  .day.is-empty { visibility: hidden; cursor: default; }
+  .day[disabled] { color: var(--text-60); cursor: not-allowed; }
+  .day.is-predicted { background: var(--primary-10); border: 1px dashed var(--primary-80); }
+  .cal--compact .day.is-predicted { border-color: var(--primary); }
+  .day.is-ovu-window { background: var(--ovulation-soft); }
+  .day.is-logged, .day.is-selected { background: var(--primary); color: var(--on-primary); }
+  .day.is-selected { animation: pop 200ms var(--ease); }
+  .day.is-in-range { background: var(--primary-20); color: var(--primary-120); }
+  .day.is-today { box-shadow: inset 0 0 0 2px var(--primary); }
+  .day.is-predicted.is-today { border-style: solid; }
+  .day.is-logged.is-today, .day.is-selected.is-today { box-shadow: inset 0 0 0 2px var(--primary), inset 0 0 0 4px var(--white); }
+  .day[disabled].is-logged, .day[disabled].is-predicted { opacity: 0.45; }
+  .cal-hint { margin-top: -4px; }
+  /* Calendar key: 12px circle markers + Caption text, gap 6/12 */
+  .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); }
+  .legend span { display: flex; align-items: center; gap: 6px; }
+  .dot { width: 12px; height: 12px; border-radius: 6px; flex: none; display: inline-block; }
+  .dot--predicted { background: var(--primary-10); border: 1px solid var(--primary); }
+  .dot--logged { background: var(--primary); }
+  .dot--range { background: var(--primary-20); }
+  .dot--ovu-window { background: var(--ovulation); }
+  .dot--today { background: var(--white); border: 1px solid var(--primary); }
+
+  /* ---- Dashboard: Next period summary (mauve, centered, gap 8) ---- */
+  .status { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
+  .status__label { font-size: 14px; line-height: 18px; font-weight: 700; color: var(--navy); }   /* H5 */
+  .status__headline { font-size: 28px; line-height: 1.2; font-weight: 700; color: var(--navy); }  /* H1 */
+  .status__line { font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); }  /* Caption */
+  .status__note { font-size: 14px; line-height: 20px; color: var(--success); font-weight: 700; }
+  .dash { display: grid; grid-template-columns: 1fr; gap: 16px; }
+  @media (min-width: 900px) { .dash { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: start; } }
+  .callout {   /* low-emphasis note */
+    display: flex; gap: 8px; align-items: flex-start; padding: 12px;
+    border: 1px solid var(--border-10); border-radius: 8px; background: var(--white);
+    font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100);
+  }
+  .callout svg { width: 18px; height: 18px; flex: none; margin-top: 1px; color: var(--text-100); }
+
+  /* ---- Period flow rate: 56px tiles, radius 8, 1px border/30, gap 8 ---- */
+  .field { display: flex; flex-direction: column; gap: 12px; }
+  .seg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 359px) { .seg { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .seg__opt {
+    height: 56px; padding: 8px; border-radius: 8px; border: 1px solid var(--border-30); background: var(--white); color: var(--text-160);
+    font-size: 14px; line-height: 20px; letter-spacing: 0.14px; font-weight: 400; text-align: center; cursor: pointer;
+    transition: background-color 150ms var(--ease), border-color 150ms var(--ease), transform 150ms var(--ease);
+  }
+  .seg__opt:active { transform: scale(0.96); }
+  @media (hover: hover) and (pointer: fine) { .seg__opt:hover:not([aria-checked="true"]) { border-color: var(--primary); } }
+  .seg__opt[aria-checked="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+  /* Selected colour deepens with flow intensity: Light (soft tint) -> Super Heavy (deep shade) */
+  .seg__opt.lvl-1[aria-checked="true"] { background: var(--flow-1, #DFD8EE); color: var(--on-flow-1, #4E3086); border-color: var(--primary); }
+  .seg__opt.lvl-2[aria-checked="true"] { background: var(--flow-2, #8163B9); color: var(--on-flow-2, #FFFFFF); border-color: var(--flow-2, #8163B9); }
+  .seg__opt.lvl-3[aria-checked="true"] { background: var(--flow-3, #613CA8); color: var(--on-flow-3, #FFFFFF); border-color: var(--flow-3, #613CA8); }
+  .seg__opt.lvl-4[aria-checked="true"] { background: var(--flow-4, #3F276D); color: var(--on-flow-4, #FFFFFF); border-color: var(--flow-4, #3F276D); }
+  /* Symptoms/additional notes: white, 1px border/30, radius 8, Body 16 */
+  .notes {
+    width: 100%; min-height: 96px; resize: vertical; display: block;
+    padding: 12px; border: 1px solid var(--border-30); border-radius: 8px; background: var(--white);
+    font: inherit; font-size: 16px; line-height: 24px; color: var(--text-160);
+    -webkit-user-select: text; -moz-user-select: text; -ms-user-select: text; user-select: text;
+    transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+  }
+  .notes::placeholder { color: var(--text-100); }
+  .notes:focus { outline: none; border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+  .notes-count { margin-top: -6px; text-align: right; font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); }
+  .table tr.has-note td { padding-bottom: 4px; }
+  .table tr.note-row td { padding-top: 0; font-size: 14px; color: var(--text-100); white-space: normal; }
+  .note-label { font-weight: 700; color: var(--navy); }
+  .optional { font-weight: 400; color: var(--text-100); }   /* "(optional)" marker on field labels */
+  .inline-error { color: var(--error); font-size: 14px; line-height: 20px; font-weight: 700; display: flex; gap: 6px; align-items: flex-start; }
+  .inline-error.shake { animation: shake 280ms var(--ease); }
+  .inline-note { color: var(--navy); background: var(--primary-10); border-radius: 8px; padding: 10px 12px; font-size: 14px; line-height: 20px; letter-spacing: 0.14px; display: flex; gap: 8px; align-items: flex-start; animation: fadeUp 200ms var(--ease) both; }
+  .inline-note svg { flex: none; color: var(--accent-text); margin-top: 1px; }
+
+  /* ---- Cycle history ---- */
+  .stats { display: flex; gap: 12px; }
+  .stat { flex: 1 1 0; display: flex; flex-direction: column; gap: 8px; text-align: center; }
+  .stat__num { font-size: 22px; line-height: 24px; font-weight: 700; color: var(--navy); }   /* H2 */
+  .stat__label { font-size: 14px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); }
+  .table-card { background: var(--white); border: 1px solid var(--border-30); border-radius: 8px; overflow: hidden; }
+  .table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 14px; }
+  .table th { text-align: left; padding: 12px 4px; font-size: 14px; line-height: 18px; font-weight: 700; color: var(--navy); background: var(--cool-grey); }
+  .table td { padding: 12px 4px; line-height: 20px; letter-spacing: 0.14px; color: var(--text-100); word-wrap: break-word; }
+  .table th:first-child, .table td:first-child { padding-left: 12px; width: 116px; }
+  .table th:last-child, .table td:last-child { padding-right: 12px; }
+  .table td:first-child { color: var(--text-160); }
+  .table tbody tr.stripe td { background: var(--mauve); }
+  .table tr.row-in { animation: fadeUp 250ms var(--ease) both; }
+  .empty { text-align: center; color: var(--text-100); }
+
+  /* ---- Bottom sheet (day details) ---- */
+  .scrim { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: rgba(10, 18, 30, 0.35); z-index: 40; opacity: 0; transition: opacity var(--dur) var(--ease); }
+  .scrim.is-open { opacity: 1; }
+  .sheet {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 41; max-width: 600px; margin: 0 auto;
+    background: var(--white); border-radius: 16px 16px 0 0; padding: 8px 16px calc(24px + var(--safe-bottom));
+    transform: translateY(100%); transition: transform 260ms var(--ease); touch-action: none;
+  }
+  .sheet.is-open { transform: translateY(0); }
+  .sheet__grip { width: 40px; height: 4px; border-radius: 2px; background: var(--border-30); margin: 4px auto 16px; }
+  .sheet__title { font-size: 18px; line-height: 24px; font-weight: 700; color: var(--navy); margin-bottom: 8px; }   /* H3 */
+  .sheet__list { list-style: none; margin: 0 0 16px; padding: 0; }
+  .sheet__list li { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 16px; line-height: 24px; color: var(--navy); }
+  .sheet .btn { width: 100%; }
+  .sheet .btn + .btn { margin-top: 12px; }
+
+  /* ---- Toasts ---- */
+  .toasts { position: fixed; left: 0; right: 0; z-index: 60; bottom: calc(100px + var(--safe-bottom)); display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; padding: 0 16px; }
+  .toast {
+    pointer-events: auto; max-width: 520px; width: 100%; display: flex; align-items: center; gap: 10px;
+    background: var(--white); color: var(--navy); border: 1px solid var(--border-30); border-left: 4px solid var(--success);
+    border-radius: 8px; padding: 12px 14px; font-size: 14px; line-height: 20px;
+    animation: toastIn 220ms var(--ease) both; touch-action: pan-y;
+  }
+  .toast--error { border-left-color: var(--error); }
+  .toast.is-leaving { animation: toastOut 200ms var(--ease) forwards; }
+  .toast svg { width: 20px; height: 20px; flex: none; }
+
+  /* ---- Loading skeleton + subtle spinner, error state ---- */
+  #loader { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 30; background: var(--white); }
+  .is-demo #loader { display: none; }
+  .sk-header { height: calc(var(--header-h) + var(--safe-top)); background: #D9DCE3; }
+  .sk-body { max-width: 600px; margin: 0 auto; padding: 24px 16px; }
+  .sk { background: var(--mauve); border-radius: 8px; position: relative; overflow: hidden; }
+  .sk::after { content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.7) 50%, rgba(255,255,255,0) 100%); transform: translateX(-100%); animation: shimmer 1.3s infinite; }
+  .sk--title { height: 24px; width: 40%; margin-bottom: 16px; }
+  .sk--card { height: 180px; margin-bottom: 16px; }
+  .sk--cal { height: 320px; background: var(--white); border: 1px solid var(--border-10); }
+  .spinner { position: absolute; top: 50%; left: 50%; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%; border: 3px solid rgba(0, 0, 0, 0.08); border-top-color: var(--primary); animation: spin 800ms linear infinite; }
+  .error-state { max-width: 360px; display: flex; flex-direction: column; align-items: center; gap: 20px; text-align: center; animation: fadeUp 250ms var(--ease) both; }
+  .error-state > svg { width: 56px; height: 56px; color: var(--text-100); }
+
+  /* ---- Microanimations ---- */
+  .screen-enter-fwd { animation: screenInRight 250ms var(--ease) both; }
+  .screen-enter-back { animation: screenInLeft 250ms var(--ease) both; }
+  .screen-enter-fade { animation: fadeUp 250ms var(--ease) both; }
+  @keyframes screenInRight { from { opacity: 0; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+  @keyframes screenInLeft { from { opacity: 0; transform: translateX(-28px); } to { opacity: 1; transform: none; } }
+  @keyframes slideInRight { from { opacity: 0.2; transform: translateX(40px); } to { opacity: 1; transform: none; } }
+  @keyframes slideInLeft { from { opacity: 0.2; transform: translateX(-40px); } to { opacity: 1; transform: none; } }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @keyframes pop { 0% { transform: scale(0.85); } 60% { transform: scale(1.05); } 100% { transform: scale(1); } }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  @keyframes bump { 0% { transform: translateY(0); } 40% { transform: translateY(-3px); } 100% { transform: translateY(0); } }
+  @keyframes shake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-5px); } 75% { transform: translateX(5px); } }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @keyframes toastOut { to { opacity: 0; transform: translateX(40px); } }
+  @keyframes shimmer { to { transform: translateX(100%); } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+    .check-badge path { stroke-dashoffset: 0; }
+    .spinner { animation: spin 1.6s linear infinite !important; }
+  }
+</style>
+</head>
+<body>
+  <!-- Loading state: light skeleton + subtle spinner (hidden in demo build) -->
+  <div id="loader" role="status" aria-live="polite">
+    <div class="sk-header"></div>
+    <div class="sk-body">
+      <div class="sk sk--title"></div>
+      <div class="sk sk--card"><div class="spinner"></div></div>
+      <div class="sk sk--cal"></div>
+    </div>
+    <span class="sr-only">Loading your cycle&hellip;</span>
+  </div>
+
+  <!-- Activity header: nav button is injected by renderHeader() -->
+  <header class="header" id="header"></header>
+
+  <main class="viewport" id="viewport" aria-live="polite"></main>
+
+  <!-- Bottom action bar: per-screen buttons + version number -->
+  <footer class="actionbar" id="actionbar">
+    <div class="actionbar__row" id="actions"></div>
+    <div class="version" id="version"></div>
+  </footer>
+
+  <div class="toasts" id="toasts" aria-live="assertive"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ==================================================================
+     0. BUILD FLAGS & CONSTANTS
+     ================================================================== */
+
+  // Bump on every iteration (shown bottom-centre of every screen).
+  var TEMPLATE_VERSION = 'v1.14';
+
+  // Demo build sets this to true (see build step). When false, demo mode
+  // still switches on automatically if the page is NOT inside Cogniss.
+  var FORCE_DEMO = false;
+
+  /* ------------------------------------------------------------------
+     SETTINGS - hard-coded in the template (no activity Custom config is
+     read). To change a value, edit it here and re-host the file; every
+     activity using this template picks up the change.
+     ------------------------------------------------------------------ */
+
+  // Data labels - must match the Question "Label" field in Creator exactly.
+  var LABELS = {
+    lastPeriodStart: 'cycle_last_period_start',
+    periodLength: 'cycle_period_length',
+    cycleLength: 'cycle_length',
+    periodStart: 'period_start_date',
+    flowRate: 'period_flow_rate',
+    loggedLength: 'period_logged_length',  // optional (see OPTIONAL_LABELS)
+    notes: 'period_notes'                  // optional
+  };
+
+  // Behaviour settings.
+  var SETTINGS = {
+    defaultPeriodLength: 5,
+    defaultCycleLength: 28,
+    minPeriodLength: 1,
+    maxPeriodLength: 14,   // Figma "Maximum Values": 14 days
+    minCycleLength: 21,
+    maxCycleLength: 45,    // Figma "Maximum Values": 45 days
+    lutealPhaseLength: 14, // ovulation = next period start - this
+    ovulationDaysBefore: 4,  // ovulation phase starts this many days before ovulation day
+    ovulationDaysAfter: 1,   // ...and ends this many days after (6-day window in total)
+    showOvulation: true,     // false hides the ovulation phase everywhere
+    notesMaxLength: 500      // character limit for "Symptoms/additional notes"
+  };
+
+  // Fallback theme (matches Figma) - used when the App has no theme set.
+  var FALLBACK_THEME = { primary: '#613CA8', dark: '#0A3C64', light: '#F5F5FB' };   // Figma tokens
+
+  var INIT_TIMEOUT_MS = 15000;
+  var REST_TIMEOUT_MS = 15000;
+  var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  var MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  var DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  var DOW_LONG = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ==================================================================
+     1. MESSAGE BRIDGE (web iframe + React Native WebView)
+     ================================================================== */
+
+  var isNative = typeof window.ReactNativeWebView !== 'undefined';
+  var isEmbedded = isNative || window.parent !== window;
+  var demoMode = FORCE_DEMO || !isEmbedded;
+
+  // Unified sender. In demo mode messages are handled locally.
+  function postToApp(key, data) {
+    if (demoMode) { demoOutbound(key, data); return; }
+    // The Cogniss bridge only accepts messages as JSON text (platform requirement).
+    var text = JSON.stringify({ key: key, data: data === undefined ? null : data });
+    if (isNative) window.ReactNativeWebView.postMessage(text);
+    else window.parent.postMessage(text, '*');
+  }
+
+  // REST_REQUEST: fields are TOP-LEVEL in the envelope (not under data),
+  // so it is built directly rather than via postToApp().
+  var reqSeq = 0;
+  var pending = {};
+  function restRequest(method, model, data, specialParams) {
+    if (demoMode) return demoRest(method, model, data);
+    return new Promise(function (resolve, reject) {
+      var id = 'req-' + (++reqSeq);
+      var timer = setTimeout(function () {
+        if (pending[id]) { delete pending[id]; reject(new Error('The app took too long to respond (' + model + ').')); }
+      }, REST_TIMEOUT_MS);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      var text = JSON.stringify({ key: 'REST_REQUEST', method: method, model: model, data: data, id: id, specialParams: specialParams || null });
+      if (isNative) window.ReactNativeWebView.postMessage(text);
+      else window.parent.postMessage(text, '*');
+    });
+  }
+
+  // Inbound listener. Android RN fires on document, iOS RN + web on window.
+  function onMessage(event) {
+    var message;
+    try { message = typeof event.data === 'string' ? JSON.parse(event.data) : event.data; } catch (e) { return; }
+    if (!message || !message.key) return;
+    try { handleMessage(message); } catch (err) { showError('Something went wrong while loading.', err); }
+  }
+  document.addEventListener('message', onMessage);
+  window.addEventListener('message', onMessage);
+
+  /* ==================================================================
+     2. INIT SEQUENCE
+     ================================================================== */
+
+  var state = {};   // init messages keyed by message.key
+  // CONFIG / TEMPLATE_VARIATION are not used (settings are hard-coded above).
+  var REQUIRED = ['API', 'USER', 'AUTH', 'ACTIVITY', 'ACTIVITY_RESPONSE', 'QUESTIONS'];
+  var started = false;
+  var initTimer = null;
+
+  function handleMessage(message) {
+    if (message.key === 'REQUEST_RESPONSE') {
+      var p = pending[message.id];
+      if (p) {
+        clearTimeout(p.timer);
+        delete pending[message.id];
+        if (message.error) p.reject(new Error(String(message.error)));
+        else p.resolve(message.data);
+      }
+      return;
+    }
+    // QUESTION_RESPONSE / QUESTION from the app after we start are
+    // acknowledgements only - this template keeps its own state.
+    if (started) return;
+    state[message.key] = message.data;
+    var ready = REQUIRED.every(function (k) { return Object.prototype.hasOwnProperty.call(state, k); });
+    if (ready) { started = true; clearTimeout(initTimer); startTemplate(); }
+  }
+
+  window.addEventListener('load', function () {
+    if (demoMode) return;  // demo boots synchronously below
+    postToApp('READY_DYNAMIC_MEDIA');
+    initTimer = setTimeout(function () {
+      if (!started) showError('We couldn\u2019t connect to the app.', new Error('Timed out waiting for: ' + REQUIRED.filter(function (k) { return !(k in state); }).join(', ')));
+    }, INIT_TIMEOUT_MS);
+  });
+
+  /* ==================================================================
+     3. RUNTIME STATE
+     ================================================================== */
+
+  var cfg = SETTINGS;    // hard-coded settings (see top of script)
+  var labels = LABELS;   // hard-coded data labels
+  var Q = {};            // label key -> { index, q }
+  var model = {          // the user's cycle data (recalled + this session)
+    setupDone: false,
+    lastPeriodStart: null,
+    periodLength: 5,
+    cycleLength: 28,
+    logs: []             // [{ date: 'YYYY-MM-DD', flow: 'Light' }]
+  };
+  var session = {        // guards so each response is sent exactly once
+    setupSubmitted: false,
+    logSubmitted: false,
+    quitSent: false
+  };
+  var draft = {};        // in-progress screen values (not yet submitted)
+  var screenStart = Date.now();
+  var current = null;    // current screen name
+
+  /* ==================================================================
+     4. START-UP: questions -> theme + history -> route
+     ================================================================== */
+
+  function startTemplate() {
+    try {
+      var missing = resolveQuestions();
+      if (missing.length) {
+        showError('This activity isn\u2019t set up correctly.',
+          new Error('Missing questions with data label(s): ' + missing.join(', ')));
+        return;
+      }
+    } catch (err) { showError('This activity isn\u2019t set up correctly.', err); return; }
+
+    // Theme failures are non-fatal (fallback colours); history failures show an error.
+    Promise.all([
+      loadTheme().then(applyTheme, function () { applyTheme({}); }),
+      loadActivityIcon(),   // never rejects - falls back to the calendar icon
+      loadHistory()
+    ]).then(function () {
+      hideLoader();
+      route();
+    }, function (err) {
+      showError('We couldn\u2019t load your cycle data.', err);
+    });
+  }
+
+  function merge() {
+    var out = {};
+    for (var i = 0; i < arguments.length; i++) {
+      var src = arguments[i];
+      if (!src || typeof src !== 'object') continue;
+      for (var k in src) if (Object.prototype.hasOwnProperty.call(src, k) && src[k] !== undefined && src[k] !== null && src[k] !== '') out[k] = src[k];
+    }
+    return out;
+  }
+
+  // Labels the template works without (feature hidden if missing).
+  var OPTIONAL_LABELS = { loggedLength: true, notes: true };
+
+  // Map each data label to its question + index in QUESTIONS.
+  function resolveQuestions() {
+    var list = Array.isArray(state.QUESTIONS) ? state.QUESTIONS : ((state.QUESTIONS && state.QUESTIONS.items) || []);
+    var missing = [];
+    Object.keys(labels).forEach(function (key) {
+      var wanted = String(labels[key]).toLowerCase();
+      var found = null;
+      for (var i = 0; i < list.length; i++) {
+        if (String(list[i].label || '').toLowerCase() === wanted) { found = { index: i, q: list[i] }; break; }
+      }
+      if (found) Q[key] = found; else if (!OPTIONAL_LABELS[key]) missing.push(labels[key]);
+    });
+    return missing;
+  }
+
+  /* ==================================================================
+     5. RECALL PREVIOUS RESPONSES (QuestionResponse) -> model
+     ------------------------------------------------------------------
+     Source: this activity's questions, current user, newest first.
+     - Setup values: latest response for each setup label.
+     - Period logs:  every period_start_date response, paired with the
+                     period_flow_rate response from the SAME attempt
+                     (parentActivityResponse).
+     - No previous setup response -> first-time user (Welcome flow).
+     ================================================================== */
+
+  function fetchResponses(key) {
+    var q = Q[key].q;
+    var userId = state.USER && (state.USER.id || state.USER._id);
+    var byQuestion = { question: q._id || q.id, user: userId, sort: '-date', limit: 200 };
+    return restRequest('list', 'QuestionResponse', byQuestion).then(itemsOf, function () {
+      // Fallback: some environments filter more reliably by label.
+      return restRequest('list', 'QuestionResponse', { label: labels[key], user: userId, sort: '-date', limit: 200 }).then(itemsOf);
+    });
+  }
+  function itemsOf(res) { return (res && (res.items || res)) || []; }
+
+  function loadHistory() {
+    var keys = ['lastPeriodStart', 'periodLength', 'cycleLength', 'periodStart', 'flowRate', 'loggedLength', 'notes'];
+    return Promise.all(keys.map(function (k) { return Q[k] ? fetchResponses(k) : Promise.resolve([]); })).then(buildModel);
+  }
+
+  // r = [setupDate, periodLength, cycleLength, periodStart, flowRate, loggedLength]
+  // response lists, each NEWEST SUBMISSION FIRST (sort: '-date').
+  // Shared by live mode and demo mode.
+  function buildModel(r) {
+    var lastStart = firstValid(r[0], function (x) { return parseDateStr(x.text); });
+    var lastStartRec = null;   // raw record, needed to update it later
+    for (var k = 0; k < r[0].length; k++) if (parseDateStr(r[0][k].text) === lastStart) { lastStartRec = r[0][k]; break; }
+    var pLen = firstValid(r[1], numberOf);
+    var cLen = firstValid(r[2], numberOf);
+    model.periodLengthRec = r[1][0] || null;   // edited when the setup entry's length is updated
+
+    model.setupDone = !!lastStart;
+    model.lastPeriodStart = lastStart;   // first-time setup date (treated as a logged period)
+    model.periodLength = clamp(pLen || cfg.defaultPeriodLength, cfg.minPeriodLength, cfg.maxPeriodLength);
+    model.cycleLength = clamp(cLen || cfg.defaultCycleLength, cfg.minCycleLength, cfg.maxCycleLength);
+
+    // Flow rate per attempt (paired with the start date from the same attempt)
+    var flowByAttempt = {}, flowRecByAttempt = {};
+    r[4].forEach(function (x) {
+      var att = x.parentActivityResponse;
+      if (att && !flowByAttempt[att]) { flowByAttempt[att] = flowName(optionId(x)); flowRecByAttempt[att] = x; }
+    });
+    // Logged length per attempt (optional question)
+    var lenRecByAttempt = {};
+    var noteRecByAttempt = {};
+    (r[6] || []).forEach(function (x) {
+      var att = x.parentActivityResponse;
+      if (att && !noteRecByAttempt[att]) noteRecByAttempt[att] = x;
+    });
+    (r[5] || []).forEach(function (x) {
+      var att = x.parentActivityResponse;
+      if (att && !lenRecByAttempt[att]) lenRecByAttempt[att] = x;
+    });
+    // Logs in submission order, newest first; clashes resolved below.
+    var logs = [];
+    r[3].forEach(function (x) {
+      var d = parseDateStr(x.text);
+      if (!d) return;
+      var att = x.parentActivityResponse, lr = lenRecByAttempt[att] || null;
+      logs.push({ date: d, flow: flowByAttempt[att] || null, length: lr ? clampLen(numberOf(lr)) : null,
+        startRec: x, flowRec: flowRecByAttempt[att] || null, lengthRec: lr,
+        note: noteRecByAttempt[att] ? String(noteRecByAttempt[att].text || '') : '', noteRec: noteRecByAttempt[att] || null });
+    });
+    // Setup entry goes LAST = oldest submission, so any log overlapping it wins.
+    if (lastStart) logs.push(setupEntry(lastStart, lastStartRec));
+    model.logs = resolveClashes(logs);
+  }
+
+  // The first-time setup date as a logged-period entry (no flow rate).
+  // startRec = the saved cycle_last_period_start record (null if saved this session).
+  // Its length is the setup period length (cycle_period_length).
+  function setupEntry(d, rec) { return { date: d, flow: null, length: null, fromSetup: true, startRec: rec || null, flowRec: null, lengthRec: null, note: '', noteRec: null }; }
+
+  // Days an entry lasts: its own logged length, else the setup length.
+  function entryLength(e) { return e.length || model.periodLength; }
+  function clampLen(n) { return n ? clamp(n, cfg.minPeriodLength, cfg.maxPeriodLength) : null; }
+
+  // Two periods clash when their day RANGES overlap
+  // (start .. start + length - 1). Input is newest-submitted first,
+  // so the first one kept wins and every older clashing log is removed.
+  function clashes(a, b) {
+    var aEnd = addDays(a.date, entryLength(a) - 1), bEnd = addDays(b.date, entryLength(b) - 1);
+    return a.date <= bEnd && b.date <= aEnd;
+  }
+  function resolveClashes(logs) {
+    var kept = [];
+    logs.forEach(function (l) {
+      for (var i = 0; i < kept.length; i++) if (clashes(kept[i], l)) return;  // older clash -> drop
+      kept.push(l);
+    });
+    return kept;
+  }
+  // Number answers: NUMBER_RESPONSE stores numberResponse; older SLIDER
+  // answers stored value. Read whichever exists.
+  function numberOf(x) {
+    if (!x) return null;
+    return toInt(x.numberResponse != null ? x.numberResponse : (x.value != null ? x.value : x.text));
+  }
+  function numberPayload(n) { return { numberResponse: n, value: n }; }
+
+  function firstValid(items, fn) {
+    for (var i = 0; i < items.length; i++) { var v = fn(items[i]); if (v) return v; }
+    return null;
+  }
+  function optionId(x) {
+    var o = x.option || (x.options && x.options[0]);
+    if (!o) return null;
+    return typeof o === 'string' ? o : (o._id || o.id || null);
+  }
+  function flowOptions() { return (Q.flowRate && Q.flowRate.q.options) || []; }
+  function flowName(id) {
+    var opts = flowOptions();
+    for (var i = 0; i < opts.length; i++) if (opts[i]._id === id || opts[i].id === id) return plainText(opts[i].text) || opts[i].label;
+    return null;
+  }
+
+  /* ==================================================================
+     5b. ACTIVITY ICON (welcome screen)
+     ------------------------------------------------------------------
+     If the activity has an Icon set in Creator, show it clipped inside a
+     white circle on the Welcome screen; otherwise (or if it can't load)
+     keep the default calendar symbol. The image is preloaded during
+     start-up so the Welcome screen never flickers.
+     ================================================================== */
+
+  var activityIconUrl = null;
+
+  function loadActivityIcon() {
+    var icon = state.ACTIVITY && state.ACTIVITY.icon;
+    if (!icon) return Promise.resolve(null);
+    var direct = typeof icon === 'object' ? (icon.url || null) : null;
+    var fileId = typeof icon === 'string' ? icon : (icon.id || icon._id || null);
+    var getUrl = direct ? Promise.resolve(direct)
+      : fileId ? restRequest('get', 'File', fileId).then(function (f) { return f && f.url; })
+      : Promise.resolve(null);
+    return getUrl.then(preloadImage).then(function (url) { activityIconUrl = url; return url; }, function () { return null; });
+  }
+
+  // Resolves with the URL once the image has loaded; null on error or after 5s.
+  function preloadImage(url) {
+    if (!url) return null;
+    return new Promise(function (resolve) {
+      var img = new Image(), done = false;
+      function finish(ok) { if (!done) { done = true; resolve(ok ? url : null); } }
+      img.onload = function () { finish(true); };
+      img.onerror = function () { finish(false); };
+      setTimeout(function () { finish(false); }, 5000);
+      img.src = url;
+    });
+  }
+
+  function heroIcon() {
+    if (activityIconUrl) {
+      return '<div class="hero-icon hero-icon--image"><img src="' + esc(activityIconUrl) + '" alt="" ' +
+        'onerror="this.parentNode.className=\'hero-icon\';this.parentNode.innerHTML=window.__ptCalIcon;"></div>';
+    }
+    return '<div class="hero-icon">' + ICON_CAL + '</div>';
+  }
+
+  /* ==================================================================
+     6. THEME (App theme with platform Settings fallback)
+     ================================================================== */
+
+  function loadTheme() {
+    if (demoMode) return Promise.resolve(demoTheme());
+    var appId = state.ACTIVITY_RESPONSE && state.ACTIVITY_RESPONSE.app;
+    return Promise.all([
+      appId ? restRequest('get', 'App', appId).then(function (a) { return (a && a.theme) || {}; }, function () { return {}; }) : Promise.resolve({}),
+      restRequest('list', 'Settings', {}).then(function (s) { var it = itemsOf(s); return (it[0] && it[0].theme) || {}; }, function () { return {}; })
+    ]).then(function (res) {
+      var app = res[0], plat = res[1];
+      return {
+        colors: merge(plat.colors || {}, app.colors || {}),
+        activityHeader: app.activityHeader || plat.activityHeader || null
+      };
+    });
+  }
+
+  function applyTheme(theme) {
+    var colors = (theme && theme.colors) || {};
+    var primary = hex(colors.primary) || FALLBACK_THEME.primary;
+    var dark = hex(colors.dark) || FALLBACK_THEME.dark;
+    var light = hex(colors.light) || FALLBACK_THEME.light;
+    var header = hex(theme && theme.activityHeader && theme.activityHeader.color) || dark;
+
+    var root = document.documentElement.style;
+    // Primary scale - same steps as the Figma tokens (primary/120, /80, /20, /10)
+    var p120 = mix(primary, '#000000', 0.2), p80 = mix(primary, '#FFFFFF', 0.2);
+    var p20 = mix(primary, '#FFFFFF', 0.8), p10 = mix(primary, '#FFFFFF', 0.9);
+    root.setProperty('--primary', primary);
+    root.setProperty('--primary-120', p120);
+    root.setProperty('--primary-80', p80);
+    root.setProperty('--primary-20', p20);
+    root.setProperty('--primary-10', p10);
+    root.setProperty('--on-primary', readableOn(primary));                  // white label, black if primary too light
+    root.setProperty('--accent-text', ensureContrast(primary, '#FFFFFF', 4.5));
+    root.setProperty('--navy', ensureContrast(dark, light, 4.5));             // text = App dark
+    root.setProperty('--mauve', light);                                       // surfaces = App light
+    root.setProperty('--text-100', ensureContrast('#505966', light, 4.5));
+    root.setProperty('--header', header);
+    root.setProperty('--on-header', readableOn(header));                      // close/back icon contrast
+
+    // Period flow rate: selected tile gets darker as flow gets heavier
+    // (Light -> Super Heavy). Labels are contrast-checked (AA 4.5:1).
+    var flow = [p20, p80, primary, mix(primary, '#000000', 0.35)];
+    flow.forEach(function (bg, i) {
+      root.setProperty('--flow-' + (i + 1), bg);
+      root.setProperty('--on-flow-' + (i + 1), i === 0 ? ensureContrast(p120, bg, 4.5) : readableOn(bg));
+    });
+  }
+
+  /* ---- Contrast helpers (WCAG 2.0 relative luminance) ---- */
+  function hex(c) {
+    if (typeof c !== 'string') return null;
+    c = c.trim();
+    var m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(c);
+    if (!m) return null;
+    var h = m[1];
+    if (h.length === 3) h = h.charAt(0) + h.charAt(0) + h.charAt(1) + h.charAt(1) + h.charAt(2) + h.charAt(2);
+    return '#' + h.toUpperCase();
+  }
+  function rgb(h) { h = hex(h); return [parseInt(h.substr(1, 2), 16), parseInt(h.substr(3, 2), 16), parseInt(h.substr(5, 2), 16)]; }
+  function toHex(a) { return '#' + a.map(function (v) { var s = Math.round(v).toString(16); return s.length === 1 ? '0' + s : s; }).join('').toUpperCase(); }
+  function luminance(h) {
+    var c = rgb(h).map(function (v) { v = v / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  }
+  function contrast(a, b) {
+    var l1 = luminance(a), l2 = luminance(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+  // White unless white fails AA (4.5:1) - then black.
+  function readableOn(bg) { return contrast('#FFFFFF', bg) >= 4.5 ? '#FFFFFF' : '#000000'; }
+  // Darken fg towards black until it reaches the ratio against bg.
+  function ensureContrast(fg, bg, ratio) {
+    var c = fg;
+    for (var i = 0; i < 20 && contrast(c, bg) < ratio; i++) c = mix(c, '#000000', 0.08);
+    return c;
+  }
+  function mix(a, b, t) {
+    var x = rgb(a), y = rgb(b);
+    return toHex([x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t]);
+  }
+
+  /* ==================================================================
+     7. DATE HELPERS (local dates as 'YYYY-MM-DD' strings)
+     ================================================================== */
+
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function toStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function fromStr(s) { var p = s.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  function parseDateStr(s) {
+    if (typeof s !== 'string') return null;
+    var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s.trim());
+    return m ? m[1] + '-' + m[2] + '-' + m[3] : null;
+  }
+  function todayStr() { return toStr(new Date()); }
+  function addDays(s, n) { var d = fromStr(s); d.setDate(d.getDate() + n); return toStr(d); }
+  function diffDays(a, b) { return Math.round((fromStr(b) - fromStr(a)) / 86400000); } // b - a
+  function fmtShort(s) { var d = fromStr(s); return d.getDate() + ' ' + MONTHS_SHORT[d.getMonth()]; }
+  function fmtLong(s) { var d = fromStr(s); return d.getDate() + ' ' + MONTHS_SHORT[d.getMonth()] + ' ' + d.getFullYear(); }
+  function fmtA11y(s) { var d = fromStr(s); return DOW_LONG[(d.getDay() + 6) % 7] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear(); }
+  function toInt(v) { var n = parseInt(v, 10); return isNaN(n) ? null : n; }
+  function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+  function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+
+  /* ==================================================================
+     8. PREDICTION ENGINE
+     ------------------------------------------------------------------
+     - Logged starts = setup date + period_start_date responses
+       (clashes resolved, newest submission wins).
+     - Anchor = latest logged start on/before today.
+     - Cycle length = average of recent valid gaps between logged starts
+       (within min/max), else the user's setting.
+     - Predictions roll forward by cycle length when a predicted window
+       passes without a log (never added to recorded history).
+     - Ovulation phase = window around (next period start - luteal length).
+     ================================================================== */
+
+  function loggedStarts() {
+    return model.logs.map(function (l) { return l.date; }).sort();
+  }
+
+  // Latest logged period start on/before today (null if none).
+  function anchor() {
+    var today = todayStr();
+    var logged = loggedStarts().filter(function (d) { return d <= today; });
+    return logged.length ? logged[logged.length - 1] : null;
+  }
+
+  // Average period length across the last 6 logged entries (used for predictions).
+  function avgPeriodLength() {
+    var es = model.logs.slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; }).slice(-6);
+    if (!es.length) return model.periodLength;
+    return Math.round(es.reduce(function (t, e) { return t + entryLength(e); }, 0) / es.length);
+  }
+  function entryAt(date) {
+    for (var i = 0; i < model.logs.length; i++) if (model.logs[i].date === date) return model.logs[i];
+    return null;
+  }
+
+  function effectiveCycle() {
+    var s = loggedStarts(), gaps = [];
+    for (var i = 1; i < s.length; i++) {
+      var g = diffDays(s[i - 1], s[i]);
+      if (g >= cfg.minCycleLength && g <= cfg.maxCycleLength) gaps.push(g);
+    }
+    gaps = gaps.slice(-6);
+    if (!gaps.length) return model.cycleLength;
+    return Math.round(gaps.reduce(function (a, b) { return a + b; }, 0) / gaps.length);
+  }
+
+  // Returns everything the dashboard + calendars need for "today".
+  function computeCycle() {
+    var today = todayStr();
+    var P = avgPeriodLength();                    // predicted periods
+    var C = effectiveCycle();
+    var L = Math.min(cfg.lutealPhaseLength, C - 1);
+    var last = anchor() || today;
+    var lastEntry = entryAt(last);
+    var lastLen = lastEntry ? entryLength(lastEntry) : P;   // the logged period's own length
+
+    // Next predicted start (rolled forward past any missed window)
+    var next = addDays(last, C);
+    while (addDays(next, P - 1) < today) next = addDays(next, C);
+    // Never predict a period that starts inside the current logged one
+    if (next <= addDays(last, lastLen - 1)) next = addDays(last, Math.max(C, lastLen));
+
+    var res = { today: today, P: P, C: C, last: last, next: next, kind: 'upcoming', day: 0 };
+    var cycleStart = addDays(next, -C) > last ? addDays(next, -C) : last;
+    var ovulation = addDays(next, -L);
+
+    if (diffDays(last, today) < lastLen) {
+      res.kind = 'logged';                      // 04 Logged period in progress
+      res.day = diffDays(last, today) + 1;
+    } else if (today === next) {
+      res.kind = 'due';                         // 02 Due today
+    } else if (today > next) {
+      res.kind = 'estimated';                   // 03 Estimated period in progress
+      res.day = diffDays(next, today) + 1;
+    }
+
+    // Upcoming next period (used for countdown text in non-period states)
+    res.nextUpcoming = today < next ? next : addDays(next, C);
+    res.daysLeft = diffDays(today, res.nextUpcoming);
+    // Ovulation phase: in it now, or days until the next one starts
+    var phaseStart = addDays(ovulation, -cfg.ovulationDaysBefore);
+    var phaseEnd = addDays(ovulation, cfg.ovulationDaysAfter);
+    res.inOvulationPhase = today >= phaseStart && today <= phaseEnd;
+    res.daysToOvulationPhase = diffDays(today, today < phaseStart ? phaseStart : addDays(phaseStart, C));
+
+    // Phase for the current cycle day
+    var ovuThis = addDays(cycleStart, C - L);
+    var cycleDay = diffDays(cycleStart, today) + 1;
+    if (res.kind === 'logged' || res.kind === 'estimated' || res.kind === 'due' || cycleDay <= (cycleStart === last ? lastLen : P)) res.phase = 'Menstrual';
+    else if (today < addDays(ovuThis, -cfg.ovulationDaysBefore)) res.phase = 'Follicular';
+    else if (today <= addDays(ovuThis, cfg.ovulationDaysAfter)) res.phase = 'Ovulation';
+    else res.phase = 'Luteal';
+    return res;
+  }
+
+  // Calendar markers: date -> { logged, predicted, ovuWindow }
+  function buildMarkers() {
+    var m = {};
+    function mark(d, k) { (m[d] = m[d] || {})[k] = true; }
+    // Ovulation phase window around the estimated ovulation date.
+    // Period days (logged / predicted) always take priority over it.
+    function markOvulationPhase(ov) {
+      for (var w = -cfg.ovulationDaysBefore; w <= cfg.ovulationDaysAfter; w++) {
+        var dd = addDays(ov, w);
+        if (m[dd] && (m[dd].logged || m[dd].predicted)) continue;
+        mark(dd, 'ovuWindow');
+      }
+    }
+    var starts = loggedStarts();
+    starts.forEach(function (s, i) {
+      var nextS = starts[i + 1];
+      var len = entryLength(entryAt(s));         // each period's own length
+      for (var k = 0; k < len; k++) {
+        var d = addDays(s, k);
+        if (nextS && d >= nextS) break;
+        mark(d, 'logged');
+      }
+    });
+    if (!anchor()) return m;
+    var c = computeCycle();
+    var P = c.P;
+    var L = Math.min(cfg.lutealPhaseLength, c.C - 1);
+    // Project 12 cycles ahead from the next predicted start
+    var start = c.next;
+    for (var n = 0; n < 12; n++) {
+      for (var j = 0; j < P; j++) { var d2 = addDays(start, j); if (!(m[d2] && m[d2].logged)) mark(d2, 'predicted'); }
+      if (cfg.showOvulation) markOvulationPhase(addDays(start, -L));
+      start = addDays(start, c.C);
+    }
+    return m;
+  }
+
+  /* ==================================================================
+     9. SUBMITTING RESPONSES (QUESTION_RESPONSE by index)
+     ================================================================== */
+
+  function elapsed() { return Math.max(1, Math.round((Date.now() - screenStart) / 1000)); }
+
+  function sendResponse(key, payload) {
+    payload.index = Q[key].index;        // non-linear: answer by position
+    payload.duration = elapsed();
+    postToApp('QUESTION_RESPONSE', payload);
+  }
+
+  // Sent ONCE: when the user taps Save on setup step 2.
+  function submitSetup() {
+    if (session.setupSubmitted) return;
+    session.setupSubmitted = true;
+    sendResponse('lastPeriodStart', { text: draft.lastStart });       // TEXT_RESPONSE
+    sendResponse('periodLength', numberPayload(draft.periodLength));  // NUMBER_RESPONSE
+    sendResponse('cycleLength', numberPayload(draft.cycleLength));    // NUMBER_RESPONSE
+    model.setupDone = true;
+    model.lastPeriodStart = draft.lastStart;
+    model.periodLength = draft.periodLength;
+    model.cycleLength = draft.cycleLength;
+    // The setup date is an already-logged period (oldest entry).
+    model.logs = resolveClashes(model.logs.concat([setupEntry(draft.lastStart)]));
+  }
+
+  // Sent ONCE per session: when the user taps Log with a valid date.
+  // Any clashing older entry (including the setup entry) is replaced.
+  function submitLog() {
+    if (session.logSubmitted) return false;
+    session.logSubmitted = true;
+    var opt = draft.flowOption;
+    sendResponse('periodStart', { text: draft.logDate });              // TEXT_RESPONSE
+    sendResponse('flowRate', { option: { _id: opt._id || opt.id } });  // MULTICHOICE
+    if (Q.loggedLength) sendResponse('loggedLength', numberPayload(draft.logLength));  // NUMBER_RESPONSE (optional question)
+    // TEXT_RESPONSE (optional question). Sent even when blank so the record
+    // exists and the note can be added/edited later through Update.
+    var note = cleanNote(draft.logNote);
+    if (Q.notes) sendResponse('notes', { text: note });
+    // Newest submission goes first, so resolveClashes() keeps it and
+    // drops any older log it overlaps.
+    model.logs = resolveClashes([{ date: draft.logDate, flow: plainText(opt.text) || opt.label,
+      length: Q.loggedLength ? draft.logLength : null, note: Q.notes ? note : '', session: true }].concat(model.logs));
+    return true;
+  }
+
+  // Logged periods (incl. the setup entry) that a new period would replace.
+  function clashingLogs(d, len) {
+    var cand = { date: d, length: len };
+    return model.logs.filter(function (l) { return clashes(l, cand); });
+  }
+
+  // QUIT exactly once - from the header close button.
+  function quit() {
+    if (session.quitSent) return;
+    session.quitSent = true;
+    postToApp('QUIT', { completeState: 'COMPLETE' });
+  }
+
+  /* ==================================================================
+     10. ROUTER + SCREEN RENDERING
+     ================================================================== */
+
+  var viewport = document.getElementById('viewport');
+  var headerEl = document.getElementById('header');
+  var actionsEl = document.getElementById('actions');
+
+  // Screen registry: render() returns HTML, actions() returns footer HTML,
+  // nav: 'close' | <screen to go back to>, swipe handlers optional.
+  var SCREENS = {};
+
+  function route() { go(model.setupDone ? 'dashboard' : 'welcome', 'fade'); }
+
+  function go(name, dir) {
+    var def = SCREENS[name];
+    if (!def) return;
+    closeSheet(true);
+    current = name;
+    screenStart = Date.now();
+    if (def.enter) def.enter();
+    renderHeader(def);
+    var div = document.createElement('div');
+    div.className = 'screen ' + (def.cls || '') + (reduceMotion ? '' : ' screen-enter-' + (dir || 'fwd'));
+    // Figma: Welcome / Setup complete / Period logged use the mauve background
+    document.body.className = document.body.className.replace(/\s*bg-mauve/g, '') + (/screen--center/.test(def.cls || '') ? ' bg-mauve' : '');
+    div.innerHTML = def.render();
+    viewport.innerHTML = '';
+    viewport.appendChild(div);
+    actionsEl.innerHTML = def.actions ? def.actions() : '';
+    window.scrollTo(0, 0);
+    if (def.after) def.after(div);
+    var h = div.querySelector('h1, h2');
+    if (h) { h.setAttribute('tabindex', '-1'); try { h.focus({ preventScroll: true }); } catch (e) { h.focus(); } }
+  }
+
+  function rerender() {
+    var def = SCREENS[current];
+    var div = viewport.firstChild;
+    div.innerHTML = def.render();
+    actionsEl.innerHTML = def.actions ? def.actions() : '';
+    if (def.after) def.after(div);
+  }
+
+  // Figma "Icon/close" (24px, stroke 2.2)
+  var ICON_CLOSE = '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/></svg>';
+  var ICON_BACK = '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15 5L8 12L15 19" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/></svg>';
+  // Figma uses Lato Bold 18 text glyphs for month navigation and steppers
+  var ICON_CHEV_L = '<span aria-hidden="true">\u2039</span>';
+  var ICON_CHEV_R = '<span aria-hidden="true">\u203A</span>';
+  var ICON_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 11v6M12 7.5v.5"/></svg>';
+  // Small tick (toasts)
+  var ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+  // Figma "Success confirmation" (88px primary circle + white tick)
+  var ICON_SUCCESS = '<svg width="88" height="88" viewBox="0 0 88 88" fill="none" aria-hidden="true"><rect width="88" height="88" rx="44" style="fill:var(--primary)"/><path d="M30 45L39 54L58 34" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" style="stroke:var(--on-primary)"/></svg>';
+  var ICON_ALERT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 7v6M12 16.5v.5"/></svg>';
+  var ICON_MINUS = '<span aria-hidden="true">\u2212</span>';
+  var ICON_PLUS = '<span aria-hidden="true">+</span>';
+  // Figma "Cycle tracking symbol" (menstrual-calendar, 152px; colour = primary/120)
+  // (also exposed as window.__ptCalIcon for the activity-icon load fallback)
+  var ICON_CAL = '<svg width="152" height="152" viewBox="0 0 152 152" fill="none" aria-hidden="true"><path fill="currentColor" d="M63.4062 53.4453C63.4062 51.8273 62.0945 50.5156 60.4766 50.5156C58.8586 50.5156 57.5469 51.8273 57.5469 53.4453V55.6719H63.4062V53.4453ZM98.8819 95.75C97.5384 97.8199 95.3894 99.3185 92.8789 99.8017V103.484H103.484V95.75H98.8819ZM78.7578 103.484H89.3633V99.8017C86.8528 99.3185 84.7038 97.8199 83.3603 95.75H78.7578V103.484ZM64.6367 103.484H75.2422V95.75H64.6367V103.484ZM50.5156 103.484H61.1211V95.75H50.5156V103.484ZM81.8752 90.7228C81.8752 88.5078 82.708 86.364 83.7926 84.5H78.7578V92.2344H81.9982C81.9173 91.7425 81.8752 91.2376 81.8752 90.7228ZM64.6367 92.2344H75.2422V84.5H64.6367V92.2344ZM50.5156 92.2344H61.1211V84.5H50.5156V92.2344ZM92.8789 77.841C93.0578 78.0022 93.2685 78.1958 93.503 78.419C94.1688 79.0527 95.0373 79.9324 95.9293 80.9844H103.484V73.25H92.8789V77.841ZM78.7578 80.9844H86.3129C87.2049 79.9324 88.0734 79.0527 88.7392 78.419C88.9737 78.1958 89.1844 78.0022 89.3633 77.841V73.25H78.7578V80.9844ZM64.6367 80.9844H75.2422V73.25H64.6367V80.9844ZM50.5156 80.9844H61.1211V73.25H50.5156V80.9844ZM87.4297 59.7734V59.1875H74.0703V59.7734C74.0703 61.3914 75.382 62.7031 77 62.7031V66.2188C73.4404 66.2188 70.5547 63.333 70.5547 59.7734V59.1875H57.5469V59.7734C57.5469 61.3914 58.8586 62.7031 60.4766 62.7031V66.2188C56.917 66.2188 54.0312 63.333 54.0312 59.7734V59.1875H50.5156V69.7344H103.484V59.1875H90.9453V59.7734C90.9453 61.3914 92.257 62.7031 93.875 62.7031V66.2188C90.3154 66.2188 87.4297 63.333 87.4297 59.7734ZM85.3908 90.7228C85.3908 93.8876 87.9564 96.4531 91.1211 96.4531C94.2858 96.4531 96.8514 93.8876 96.8514 90.7228C96.8514 88.4008 95.3364 85.7934 93.5072 83.5681C92.6465 82.5211 91.7813 81.6365 91.1211 81.0057C90.4609 81.6365 89.5957 82.5211 88.735 83.5681C86.9058 85.7934 85.3908 88.4008 85.3908 90.7228ZM100.367 90.7228C100.367 91.2376 100.325 91.7425 100.244 92.2344H103.484V84.5H98.4495C99.5342 86.364 100.367 88.5078 100.367 90.7228ZM79.9297 53.4453C79.9297 51.8273 78.618 50.5156 77 50.5156C75.382 50.5156 74.0703 51.8273 74.0703 53.4453V55.6719H79.9297V53.4453ZM96.8047 53.4453C96.8047 51.8273 95.493 50.5156 93.875 50.5156C92.257 50.5156 90.9453 51.8273 90.9453 53.4453V55.6719H96.8047V53.4453ZM100.32 55.6719H107V107H47V55.6719H54.0312V53.4453C54.0312 49.8857 56.917 47 60.4766 47C64.0362 47 66.9219 49.8857 66.9219 53.4453V55.6719H70.5547V53.4453C70.5547 49.8857 73.4404 47 77 47C80.5596 47 83.4453 49.8857 83.4453 53.4453V55.6719H87.4297V53.4453C87.4297 49.8857 90.3154 47 93.875 47C97.4346 47 100.32 49.8857 100.32 53.4453V55.6719Z"/></svg>';
+  window.__ptCalIcon = ICON_CAL;
+
+  function renderHeader(def) {
+    var isClose = def.nav === 'close';
+    headerEl.innerHTML = '<button class="header__btn" type="button" data-action="' + (isClose ? 'close' : 'back') + '" aria-label="' + (isClose ? 'Close' : 'Back') + '">' + (isClose ? ICON_CLOSE : ICON_BACK) + '</button>';
+  }
+
+  function btn(label, action, kind, disabled, extra) {
+    return '<button type="button" class="btn btn--' + (kind || 'primary') + '" data-action="' + action + '"' + (disabled ? ' disabled aria-disabled="true"' : '') + (extra || '') + '>' + esc(label) + '</button>';
+  }
+
+  /* ---------- 01 Welcome ---------- */
+  SCREENS.welcome = {
+    nav: 'close', cls: 'screen--center',
+    render: function () {
+      return heroIcon() +
+        '<div class="center-copy"><h1 class="h2">Track your cycle</h1>' +
+        '<p class="body">Log your period, see when the next one is due and spot changes over time.</p>' +
+        '<p class="small">Predictions are estimates, not contraception or medical advice. Your data stays in this app.</p></div>';
+    },
+    actions: function () { return btn('Get started', 'start'); },
+    onSwipeLeft: function () { startSetup(); }
+  };
+
+  function startSetup() {
+    draft.lastStart = draft.lastStart || null;
+    draft.periodLength = draft.periodLength || cfg.defaultPeriodLength;
+    draft.cycleLength = draft.cycleLength || cfg.defaultCycleLength;
+    go('setupDate');
+  }
+
+  /* ---------- 02 Last period (setup step 1 of 2) ---------- */
+  SCREENS.setupDate = {
+    nav: 'welcome',
+    enter: function () { calInit('setup', draft.lastStart || todayStr()); },
+    render: function () {
+      return '<div class="heading"><p class="eyebrow">Step 1 of 2</p><h1 class="h1">When did your last period start?</h1></div>' +
+        renderCalendar('setup', { select: true, selected: draft.lastStart, maxDate: todayStr(), markers: {} });
+    },
+    // Next is only available after a date is selected (Figma note)
+    actions: function () { return btn('Next', 'setup-next', 'primary', !draft.lastStart); },
+    onSwipeLeft: function () { if (draft.lastStart) go('setupLengths'); },
+    onSwipeRight: function () { go('welcome', 'back'); }
+  };
+
+  /* ---------- 03 Period & cycle length (setup step 2 of 2) ---------- */
+  SCREENS.setupLengths = {
+    nav: 'setupDate',
+    render: function () {
+      return '<div class="heading"><p class="eyebrow">Step 2 of 2</p><h1 class="h1">How long do your periods and cycles last?</h1></div>' +
+        stepper('periodLength', 'Period length', draft.periodLength, cfg.minPeriodLength, cfg.maxPeriodLength) +
+        stepper('cycleLength', 'Cycle length', draft.cycleLength, cfg.minCycleLength, cfg.maxCycleLength) +
+        '<p class="small">Not sure? Keep the defaults. Predictions improve as you log more periods.</p>';
+    },
+    actions: function () { return btn('Back', 'go:setupDate', 'tonal') + btn('Save', 'setup-save'); },
+    onSwipeRight: function () { go('setupDate', 'back'); }
+  };
+
+  function stepper(key, label, val, min, max) {
+    return '<div class="card stepper" role="group" aria-label="' + label + '">' +
+      '<div><div class="stepper__label">' + label + '</div><div class="stepper__value" id="val-' + key + '" aria-live="polite">' + plural(val, 'day') + '</div></div>' +
+      '<div class="stepper__ctrls">' +
+      '<button type="button" class="icon-btn" data-action="step:' + key + ':-1" aria-label="Decrease ' + label.toLowerCase() + '"' + (val <= min ? ' disabled' : '') + '>' + ICON_MINUS + '</button>' +
+      '<button type="button" class="icon-btn" data-action="step:' + key + ':1" aria-label="Increase ' + label.toLowerCase() + '"' + (val >= max ? ' disabled' : '') + '>' + ICON_PLUS + '</button>' +
+      '</div></div>';
+  }
+
+  /* ---------- 04 Setup complete ---------- */
+  SCREENS.setupDone = {
+    nav: 'close', cls: 'screen--center',
+    render: function () {
+      var c = computeCycle();
+      return '<div class="check-badge">' + ICON_SUCCESS + '</div>' +
+        '<div class="center-copy"><h1 class="h2">You\u2019re all set</h1>' +
+        '<p class="body">Your next period is estimated around ' + fmtShort(c.nextUpcoming) + '. Log each period to make this more accurate.</p></div>';
+    },
+    actions: function () { return btn('Go to my cycle', 'go:dashboard'); }
+  };
+
+  /* ---------- 05 My cycle (dashboard) ---------- */
+  SCREENS.dashboard = {
+    nav: 'close', cls: 'screen--wide screen--dash',
+    enter: function () { if (!calState.dash) calInit('dash', todayStr()); },
+    render: function () {
+      var c = computeCycle();
+      return '<h1 class="h1">My cycle</h1><div class="dash">' +
+        '<div class="dash__side">' + statusCard(c) + '</div>' +
+        renderCalendar('dash', { select: false, compact: true, markers: buildMarkers(), legend: true }) +
+        '</div>' + predictionNote();
+    },
+    actions: function () { return btn('History', 'go:history', 'secondary'); }
+  };
+
+  // The five dashboard states from the Figma "Dashboard Variations" section.
+  function statusCard(c) {
+    var label, headline, lines = [];
+    var daysTxt = function (n) { return n === 0 ? 'today' : (n === 1 ? 'tomorrow' : 'in ' + n + ' days'); };
+    if (c.kind === 'logged') {
+      label = 'Logged period'; headline = 'Day ' + c.day + ' of your period';
+      lines.push('Next period estimated ' + daysTxt(c.daysLeft) + '.', 'Phase: Menstrual');
+    } else if (c.kind === 'due') {
+      label = 'Estimated period'; headline = 'May start today';
+      lines.push('Has it started? Log your period for more accurate predictions.');
+    } else if (c.kind === 'estimated') {
+      label = 'Estimated period'; headline = 'Day ' + c.day + ' of your period';
+      lines.push('Has it started? Log your period for more accurate predictions.');
+    } else {
+      label = 'Next period'; headline = (c.daysLeft === 1 ? '1 day left' : c.daysLeft + ' days left');
+      if (cfg.showOvulation && !c.inOvulationPhase) lines.push('Ovulation phase: starts ' + daysTxt(c.daysToOvulationPhase));
+      lines.push('Estimated phase: ' + c.phase);
+    }
+    // Logged period in progress -> "Update" (fix a wrong start date / flow)
+    // instead of "Log period".
+    var logBtn;
+    if (c.kind === 'logged' && currentEntry()) logBtn = btn('Update', 'go:update');
+    else if (session.logSubmitted) logBtn = btn('\u2713 Period logged', 'noop', 'done', true) + '<p class="status__note">Logged for this session. Open the activity again to log another period.</p>';
+    else logBtn = btn('Log period', 'go:log');
+    return '<section class="card status" aria-label="Cycle status">' +
+      '<p class="status__label">' + label + '</p>' +
+      '<h2 class="status__headline">' + headline + '</h2>' +
+      lines.map(function (l) { return '<p class="status__line">' + l + '</p>'; }).join('') +
+      logBtn + '</section>';
+  }
+
+  // Low-emphasis note at the bottom of the dashboard (always visible).
+  function predictionNote() {
+    return '<aside class="callout" aria-label="About these predictions">' + ICON_INFO +
+      '<p>Estimated dates are based on your cycle length and the periods you\u2019ve logged, and become less reliable without recent logs. ' +
+      'Predictions are not contraception or medical advice.</p></aside>';
+  }
+
+  /* ---------- 06 Log period ---------- */
+  SCREENS.log = {
+    nav: 'dashboard',
+    enter: function () {
+      var opts = flowOptions();
+      draft.logDate = draft.presetLogDate || null;
+      draft.presetLogDate = null;
+      draft.flowOption = draft.flowOption || opts[0] || null;   // Light selected by default (Figma)
+      draft.logLength = avgPeriodLength();                        // sensible default
+      draft.logNote = '';
+      calInit('log', draft.logDate || todayStr());
+    },
+    render: function () {
+      return '<h1 class="h1">When did your recent period start?</h1>' +
+        renderCalendar('log', { select: true, selected: draft.logDate, rangeLength: Q.loggedLength ? draft.logLength : 0, maxDate: todayStr(), markers: buildMarkers(), legend: 'log',
+          extra: replaceNotice(draft.logDate, Q.loggedLength ? draft.logLength : null) }) +
+        (Q.loggedLength ? lengthStepper('logLength', draft.logLength) : '') +
+        flowPicker(draft.flowOption, 'flow') +
+        (Q.notes ? notesField('logNote', draft.logNote) : '');
+    },
+    actions: function () { return btn('Log', 'log-save', 'primary', !draft.logDate || !draft.flowOption); },
+    onSwipeRight: function () { go('dashboard', 'back'); }
+  };
+
+  // "Period length" stepper (used by Log + Update screens).
+  function lengthStepper(key, val) {
+    return '<div class="field"><p class="field-label">Period length</p>' +
+      stepper(key, 'Days of bleeding', val, cfg.minPeriodLength, cfg.maxPeriodLength) + '</div>';
+  }
+
+  // Flow-rate radio group (used by Log + Update screens).
+  function flowPicker(selected, action) {
+    return '<div class="field"><p class="field-label" id="flow-label">Period flow rate</p>' +
+      '<div class="seg" role="radiogroup" aria-labelledby="flow-label">' +
+      flowOptions().map(function (o, i, all) {
+        var on = !!selected && optId(selected) === optId(o);
+        var level = all.length > 1 ? Math.round(i / (all.length - 1) * 3) + 1 : 3;   // 1 = lightest flow
+        return '<button type="button" class="seg__opt lvl-' + level + '" role="radio" aria-checked="' + on + '" data-action="' + action + ':' + i + '">' + esc(plainText(o.text) || o.label) + '</button>';
+      }).join('') + '</div></div>';
+  }
+  function optId(o) { return o ? (o._id || o.id) : null; }
+
+  // "Symptoms/additional notes" text box (Log + Update screens).
+  // Typing updates the draft WITHOUT re-rendering, so focus is never lost.
+  function notesField(key, val) {
+    var max = cfg.notesMaxLength;
+    return '<div class="field"><label class="field-label" for="notes-input">Symptoms/additional notes <span class="optional">(optional)</span></label>' +
+      '<textarea id="notes-input" class="notes" data-note="' + key + '" rows="3" maxlength="' + max + '" ' +
+      'placeholder="e.g. cramps, headache, low energy" aria-describedby="notes-count">' + esc(val || '') + '</textarea>' +
+      '<p class="notes-count" id="notes-count" aria-live="polite">' + (val || '').length + ' / ' + max + '</p></div>';
+  }
+  function cleanNote(v) { return String(v || '').replace(/^\s+|\s+$/g, '').slice(0, cfg.notesMaxLength); }
+
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (!t || !t.getAttribute || !t.getAttribute('data-note')) return;
+    draft[t.getAttribute('data-note')] = t.value;
+    var c = document.getElementById('notes-count');
+    if (c) c.textContent = t.value.length + ' / ' + cfg.notesMaxLength;
+    // Update screen: enable the button once something actually changed
+    if (current === 'update') actionsEl.innerHTML = SCREENS.update.actions();
+  });
+  // Keep the text box visible above the on-screen keyboard / action bar
+  document.addEventListener('focusin', function (e) {
+    var t = e.target;
+    if (t && t.tagName === 'TEXTAREA') setTimeout(function () { try { t.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' }); } catch (x) { t.scrollIntoView(false); } }, 250);
+  });
+  function findFlowOption(name) {
+    var opts = flowOptions();
+    for (var i = 0; i < opts.length; i++) if ((plainText(opts[i].text) || opts[i].label) === name) return opts[i];
+    return null;
+  }
+
+  /* ---------- Update current period (edit existing records) ---------- */
+
+  // The logged entry for the period currently in progress / most recent.
+  function currentEntry() {
+    var a = anchor();
+    if (!a) return null;
+    for (var i = 0; i < model.logs.length; i++) if (model.logs[i].date === a) return model.logs[i];
+    return null;
+  }
+
+  SCREENS.update = {
+    nav: 'dashboard',
+    enter: function () {
+      var e = currentEntry();
+      draft.edit = e;
+      draft.editDate = e ? e.date : null;
+      draft.editFlow = e ? findFlowOption(e.flow) : null;
+      draft.editLength = e ? entryLength(e) : null;
+      draft.editNote = e ? (e.note || '') : '';
+      draft.editError = null;
+      draft.updating = false;
+      calInit('update', draft.editDate || todayStr());
+      calState.update.min = e ? updateMinDate(e) : null;   // limits month navigation too
+    },
+    render: function () {
+      var e = draft.edit;
+      if (!e) return '<h1 class="h1">Update period</h1><div class="card empty">There\u2019s no current period to update.</div>';
+      return '<div class="heading"><p class="eyebrow">Currently starts ' + fmtLong(e.date) + '</p>' +
+        '<h1 class="h1">Update your period start date</h1></div>' +
+        renderCalendar('update', { select: true, selected: draft.editDate, rangeLength: canEditLength(e) ? draft.editLength : 0,
+          minDate: updateMinDate(e), maxDate: todayStr(), markers: markersWithout(e), legend: 'log', ovulation: false,
+          extra: '<p class="small cal-hint">' + updateRangeHint(e) + '</p>' +
+            (draft.editError ? '<p class="inline-error shake" role="alert">' + ICON_ALERT.replace('<svg', '<svg width="18" height="18"') + '<span>' + esc(draft.editError) + '</span></p>' : '') }) +
+        (canEditLength(e) ? lengthStepper('editLength', draft.editLength) : '') +
+        // Setup entries have no flow-rate record, so flow can't change.
+        (e.fromSetup ? '' : flowPicker(draft.editFlow, 'eflow')) +
+        (canEditNote(e) ? notesField('editNote', draft.editNote) : '');
+    },
+    actions: function () {
+      var e = draft.edit;
+      var flowChanged = !!e && !e.fromSetup && !!draft.editFlow && (plainText(draft.editFlow.text) || draft.editFlow.label) !== e.flow;
+      var lengthChanged = !!e && canEditLength(e) && draft.editLength !== entryLength(e);
+      var noteChanged = !!e && canEditNote(e) && cleanNote(draft.editNote) !== (e.note || '');
+      var changed = !!e && (draft.editDate !== e.date || flowChanged || lengthChanged || noteChanged);
+      if (draft.updating) return '<button type="button" class="btn btn--primary" disabled aria-busy="true"><span class="btn-spin" aria-hidden="true"></span>Updating\u2026</button>';
+      return btn('Update', 'update-save', 'primary', !changed);
+    },
+    onSwipeRight: function () { if (!draft.updating) go('dashboard', 'back'); }
+  };
+
+  // Notes can be edited for logs that have a saved notes record (or were
+  // logged this session, so the record can be looked up). Setup has none.
+  function canEditNote(e) { return !!e && !!Q.notes && !e.fromSetup && (!!e.noteRec || !!e.session); }
+
+  // Setup entries edit cycle_period_length; logs need the optional question.
+  function canEditLength(e) { return !!e && (e.fromSetup ? !!Q.periodLength : !!Q.loggedLength); }
+
+  // The logged period just before entry e (by start date), or null.
+  function previousEntry(e) {
+    var prev = null;
+    model.logs.forEach(function (l) { if (l !== e && l.date < e.date && (!prev || l.date > prev.date)) prev = l; });
+    return prev;
+  }
+  // Earliest allowed new start date: the day after the previous period ends.
+  function updateMinDate(e) {
+    var prev = previousEntry(e);
+    return prev ? addDays(prev.date, entryLength(prev)) : null;
+  }
+  function updateRangeHint(e) {
+    var min = updateMinDate(e);
+    if (!min) return 'You can choose any start date up to today.';
+    if (min >= todayStr()) return 'Your previous period ended ' + fmtShort(addDays(min, -1)) + ', so the start date can only be today.';
+    return 'Choose a start date between ' + fmtShort(min) + ' (after your previous period ended) and today.';
+  }
+
+  // Calendar markers as if entry e weren't logged (so the move is visible).
+  function markersWithout(e) {
+    var saved = model.logs;
+    model.logs = saved.filter(function (l) { return l !== e; });
+    try { return buildMarkers(); } finally { model.logs = saved; }
+  }
+
+  function onUpdateSave() {
+    var e = draft.edit;
+    if (!e || draft.updating) return;
+    var cand = { date: draft.editDate, length: canEditLength(e) ? draft.editLength : entryLength(e) };
+    var others = model.logs.filter(function (l) { return l !== e && clashes(l, cand); });
+    if (others.length) {
+      draft.editError = 'This overlaps your period logged on ' + fmtLong(others[0].date) + '. Pick a different date.';
+      rerender();
+      return;
+    }
+    draft.updating = true;
+    draft.editError = null;
+    rerender();
+    updateEntry(e, draft.editDate, e.fromSetup ? null : draft.editFlow, canEditLength(e) ? draft.editLength : null,
+      canEditNote(e) ? cleanNote(draft.editNote) : null).then(function () {
+      draft.updating = false;
+      toast('Period updated', 'success');
+      go('dashboard', 'back');
+    }, function (err) {
+      draft.updating = false;
+      draft.editError = 'We couldn\u2019t update your period. Please try again.';
+      rerender();
+      if (window.console && console.error) console.error('[Period Tracking] Update failed - ' + (err && err.message ? err.message : 'unknown error'));
+      toast('Your changes weren\u2019t saved. Please try again.', 'error');
+    });
+  }
+
+  // Write the change to the EXISTING QuestionResponse records (REST put),
+  // then mirror it in the local model.
+  function updateEntry(e, newDate, newFlow, newLength, newNote) {
+    var lenChanged = newLength != null && newLength !== entryLength(e);
+    var noteChanged = newNote != null && newNote !== (e.note || '');
+    return ensureRecords(e, lenChanged, noteChanged).then(function () {
+      var jobs = [];
+      if (noteChanged) {
+        if (!e.noteRec) throw new Error('The saved note wasn\u2019t found.');
+        jobs.push(restRequest('put', 'QuestionResponse', withChanges(e.noteRec, { text: newNote })));
+      }
+      if (lenChanged) {
+        if (!e.lengthRec) throw new Error('The saved period length wasn\u2019t found.');
+        jobs.push(restRequest('put', 'QuestionResponse', withChanges(e.lengthRec, numberPayload(newLength))));
+      }
+      if (newDate !== e.date) {
+        jobs.push(restRequest('put', 'QuestionResponse', withChanges(e.startRec, { text: newDate })));
+      }
+      if (newFlow && e.flowRec && optId(newFlow) !== optionId(e.flowRec)) {
+        var cur = e.flowRec.option;
+        var val = cur && typeof cur === 'object' ? { _id: optId(newFlow) } : optId(newFlow);  // keep the record's shape
+        jobs.push(restRequest('put', 'QuestionResponse', withChanges(e.flowRec, { option: val })));
+      }
+      return Promise.all(jobs);
+    }).then(function () {
+      e.date = newDate;
+      e.startRec.text = newDate;
+      if (newFlow && e.flowRec) { e.flow = plainText(newFlow.text) || newFlow.label; e.flowRec.option = optId(newFlow); }
+      if (e.fromSetup) model.lastPeriodStart = newDate;
+      if (noteChanged) { e.note = newNote; e.noteRec.text = newNote; }
+      if (lenChanged) {
+        e.lengthRec.value = newLength; e.lengthRec.numberResponse = newLength;
+        if (e.fromSetup) model.periodLength = newLength; else e.length = newLength;
+      }
+    });
+  }
+
+  // Copy of a record with changes applied (put expects the full record + id).
+  function withChanges(rec, changes) {
+    var out = {}, k;
+    for (k in rec) if (Object.prototype.hasOwnProperty.call(rec, k)) out[k] = rec[k];
+    for (k in changes) if (Object.prototype.hasOwnProperty.call(changes, k)) out[k] = changes[k];
+    out.id = rec.id || rec._id;
+    return out;
+  }
+
+  // Entries saved earlier in THIS session have no record yet - find them by
+  // question + date (and the flow record from the same attempt). Retries
+  // because the app may still be finishing the save.
+  function ensureRecords(e, needLength, needNote) {
+    var needFlow = !e.fromSetup && !e.flowRec;
+    if (e.fromSetup && needLength && !e.lengthRec && model.periodLengthRec) e.lengthRec = model.periodLengthRec;
+    var needLen = !!needLength && !e.lengthRec;
+    var needNoteRec = !!needNote && !e.noteRec;
+    if (e.startRec && !needFlow && !needLen && !needNoteRec) return Promise.resolve();
+    var userId = state.USER && (state.USER.id || state.USER._id);
+    var key = e.fromSetup ? 'lastPeriodStart' : 'periodStart';
+    return withRetry(function () {
+      var find = e.startRec ? Promise.resolve(e.startRec) :
+        restRequest('list', 'QuestionResponse', { question: qid(key), user: userId, sort: '-date', limit: 20 }).then(function (res) {
+          var items = itemsOf(res);
+          for (var i = 0; i < items.length; i++) if (parseDateStr(items[i].text) === e.date) return items[i];
+          throw new Error('Your saved period wasn\u2019t found yet.');
+        });
+      return find.then(function (rec) {
+        e.startRec = rec;
+        var att = rec.parentActivityResponse;
+        // Find a sibling record (same attempt) for another question.
+        function sibling(key) {
+          return restRequest('list', 'QuestionResponse', { question: qid(key), user: userId, parentActivityResponse: att, sort: '-date', limit: 20 }).then(function (res) {
+            var items = itemsOf(res);
+            for (var i = 0; i < items.length; i++) if (items[i].parentActivityResponse === att) return items[i];
+            return null;
+          });
+        }
+        var jobs = [];
+        if (needFlow) jobs.push(sibling('flowRate').then(function (x) { if (x) e.flowRec = x; }));
+        if (needNoteRec) jobs.push(sibling('notes').then(function (x) {
+          if (!x) throw new Error('Your saved note wasn\u2019t found yet.');
+          e.noteRec = x;
+        }));
+        if (needLen) jobs.push(sibling(e.fromSetup ? 'periodLength' : 'loggedLength').then(function (x) {
+          if (!x) throw new Error('Your saved period length wasn\u2019t found yet.');
+          e.lengthRec = x;
+          if (e.fromSetup) model.periodLengthRec = x;
+        }));
+        return Promise.all(jobs);
+      });
+    }, 3, 800);
+  }
+  function qid(key) { return Q[key].q._id || Q[key].q.id; }
+  function withRetry(fn, tries, delay) {
+    return fn().then(null, function (err) {
+      if (tries <= 1) throw err;
+      return new Promise(function (res) { setTimeout(res, delay); }).then(function () { return withRetry(fn, tries - 1, delay); });
+    });
+  }
+
+  // Tell the user up-front when logging will replace an earlier log.
+  function replaceNotice(d, len) {
+    if (!d) return '';
+    var c = clashingLogs(d, len);
+    if (!c.length) return '';
+    var dates = c.map(function (l) { return fmtLong(l.date); }).join(', ');
+    return '<p class="inline-note" role="status">' + ICON_ALERT.replace('<svg', '<svg width="18" height="18"') +
+      '<span>This overlaps your period logged on ' + esc(dates) + '. Logging will replace it.</span></p>';
+  }
+
+  /* ---------- 08 Period logged ---------- */
+  SCREENS.logged = {
+    nav: 'close', cls: 'screen--center',
+    render: function () {
+      return '<div class="check-badge">' + ICON_SUCCESS + '</div>' +
+        '<div class="center-copy"><h1 class="h2">Thank you</h1>' +
+        '<p class="body">Regularly tracking your periods helps us predict your next period more accurately.</p></div>';
+    },
+    actions: function () { return btn('Go to my cycle', 'go:dashboard'); }
+  };
+
+  /* ---------- 07 Cycle history ---------- */
+  SCREENS.history = {
+    nav: 'dashboard',
+    render: function () {
+      var rows = historyRows();
+      var avgCycle = effectiveCycle();
+      var html = '<h1 class="h1">Cycle History</h1>' +
+        '<div class="stats"><div class="card stat"><div class="stat__num">' + plural(avgCycle, 'day') + '</div><div class="stat__label">Avg cycle</div></div>' +
+        '<div class="card stat"><div class="stat__num">' + plural(avgPeriodLength(), 'day') + '</div><div class="stat__label">Avg period</div></div></div>';
+      if (!rows.length) return html + '<div class="card empty">No periods logged yet. Log your period to start building your history.</div>';
+      return html + '<div class="table-card"><table class="table"><thead><tr><th scope="col">Date</th><th scope="col">Cycle</th><th scope="col">Length</th><th scope="col">Rate</th></tr></thead><tbody>' +
+        rows.map(function (r, i) {
+          var delay = 'animation-delay:' + Math.min(i * 30, 240) + 'ms';
+          var stripe = i % 2 ? ' stripe' : '';   // note row shares its period row's stripe
+          return '<tr class="row-in' + stripe + (r.note ? ' has-note' : '') + '" style="' + delay + '"><td>' + fmtLong(r.date) + '</td><td>' + r.cycle + '</td><td>' + plural(r.length, 'day') + '</td><td>' + esc(r.flow || '\u2014') + '</td></tr>' +
+            (r.note ? '<tr class="row-in note-row' + stripe + '" style="' + delay + '"><td colspan="4"><span class="note-label">Notes:</span> ' + esc(r.note) + '</td></tr>' : '');
+        }).join('') + '</tbody></table></div>';
+    },
+    actions: function () { return btn('Go to my cycle', 'go:dashboard', 'secondary'); },
+    onSwipeRight: function () { go('dashboard', 'back'); }
+  };
+
+  // Logged periods only (setup date is not a log), newest-first;
+  // cycle = days until the following logged start.
+  function historyRows() {
+    var flows = {};
+    model.logs.forEach(function (l) { flows[l.date] = l.flow; });
+    var s = loggedStarts();
+    var rows = s.map(function (d, i) {
+      return { date: d, cycle: s[i + 1] ? plural(diffDays(d, s[i + 1]), 'day') : 'Current', flow: flows[d] || null, length: entryLength(entryAt(d)), note: (entryAt(d) || {}).note || '' };
+    });
+    return rows.reverse();
+  }
+
+  /* ==================================================================
+     11. CALENDAR COMPONENT (Mon-first month grid)
+     ================================================================== */
+
+  var calState = {};   // id -> { y, m, dir }
+  function calInit(id, dateStr) { var d = fromStr(dateStr); calState[id] = { y: d.getFullYear(), m: d.getMonth(), dir: '' }; }
+
+  function canGoNext(id) {
+    var s = calState[id];
+    var t = new Date();
+    if (id === 'dash') return (s.y * 12 + s.m) < (t.getFullYear() * 12 + t.getMonth() + 12);
+    return (s.y * 12 + s.m) < (t.getFullYear() * 12 + t.getMonth());   // no future months when selecting
+  }
+  function canGoPrev(id) {
+    var s = calState[id], t = new Date();
+    if (s.min) { var m = fromStr(s.min); return (s.y * 12 + s.m) > (m.getFullYear() * 12 + m.getMonth()); }
+    return (s.y * 12 + s.m) > (t.getFullYear() * 12 + t.getMonth() - 24);
+  }
+
+  function renderCalendar(id, o) {
+    var s = calState[id];
+    var today = todayStr();
+    var first = new Date(s.y, s.m, 1);
+    var lead = (first.getDay() + 6) % 7;      // Monday-first offset
+    var count = new Date(s.y, s.m + 1, 0).getDate();
+    var html = '<div class="cal' + (o.compact ? ' cal--compact' : '') + '" data-cal="' + id + '">' +
+      '<div class="cal__head"><h2 class="cal__title" aria-live="polite">' + MONTHS[s.m] + ' ' + s.y + '</h2><div class="cal__nav">' +
+      '<button type="button" data-action="cal:' + id + ':-1" aria-label="Previous month"' + (canGoPrev(id) ? '' : ' disabled') + '>' + ICON_CHEV_L + '</button>' +
+      '<button type="button" data-action="cal:' + id + ':1" aria-label="Next month"' + (canGoNext(id) ? '' : ' disabled') + '>' + ICON_CHEV_R + '</button>' +
+      '</div></div><div class="cal__grid ' + (s.dir && !reduceMotion ? 'slide-' + s.dir : '') + '" role="grid">';
+    DOW.forEach(function (d) { html += '<div class="cal__dow" aria-hidden="true">' + d + '</div>'; });
+    for (var i = 0; i < lead; i++) html += '<span class="day is-empty" aria-hidden="true"></span>';
+    for (var day = 1; day <= count; day++) {
+      var ds = s.y + '-' + pad(s.m + 1) + '-' + pad(day);
+      var mk = (o.markers && o.markers[ds]) || {};
+      var cls = ['day'], notes = [];
+      var future = o.maxDate && ds > o.maxDate;
+      var tooEarly = o.minDate && ds < o.minDate;          // outside the allowed range
+      var inRange = o.select && o.selected && o.rangeLength > 1 && ds > o.selected && diffDays(o.selected, ds) < o.rangeLength;
+      if (o.select && o.selected === ds) { cls.push('is-selected'); notes.push('selected start'); }
+      else if (inRange) { cls.push('is-in-range'); notes.push('selected period day'); }
+      else if (mk.logged && !inRange) { cls.push('is-logged'); notes.push('logged period'); }
+      else if (mk.predicted) { cls.push('is-predicted'); notes.push('predicted period'); }
+      if (o.select && (o.selected === ds || inRange)) { /* selection wins */ }
+      else if (mk.ovuWindow && o.ovulation !== false) { cls.push('is-ovu-window'); notes.push('estimated ovulation phase'); }
+      if (ds === today) { cls.push('is-today'); notes.push('today'); }
+      html += '<button type="button" class="' + cls.join(' ') + '" data-action="day:' + id + ':' + ds + '"' +
+        (future || tooEarly ? ' disabled' : '') + ' aria-label="' + fmtA11y(ds) + (notes.length ? ', ' + notes.join(', ') : '') + '"' +
+        (o.select ? ' aria-pressed="' + (o.selected === ds) + '"' : '') + '>' + day + '</button>';
+    }
+    html += '</div>';
+    if (o.legend) {
+      // Order follows the Figma calendar key
+      html += '<div class="legend" aria-hidden="true"><span><i class="dot dot--predicted"></i>Predicted period</span>' +
+        (cfg.showOvulation && o.ovulation !== false ? '<span><i class="dot dot--ovu-window"></i>Ovulation phase</span>' : '') +
+        '<span><i class="dot dot--logged"></i>Logged period</span>' +
+        (o.rangeLength > 1 ? '<span><i class="dot dot--range"></i>Selected period</span>' : '') +
+        '<span><i class="dot dot--today"></i>Today</span></div>';
+    }
+    s.dir = '';
+    return html + (o.extra || '') + '</div>';
+  }
+
+  function calMove(id, delta) {
+    if (delta > 0 && !canGoNext(id)) return;
+    if (delta < 0 && !canGoPrev(id)) return;
+    var s = calState[id];
+    var d = new Date(s.y, s.m + delta, 1);
+    s.y = d.getFullYear(); s.m = d.getMonth(); s.dir = delta > 0 ? 'next' : 'prev';
+    rerender();
+  }
+
+  /* ==================================================================
+     12. EVENT HANDLING (single delegated click handler)
+     ================================================================== */
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest ? e.target.closest('[data-action]') : null;
+    if (!el || el.disabled) return;
+    var a = el.getAttribute('data-action').split(':');
+    switch (a[0]) {
+      case 'close': quit(); break;
+      case 'return': returnToApp(); break;
+      case 'back': if (!draft.updating) goBack(); break;
+      case 'start': startSetup(); break;
+      case 'go': go(a[1], isBackTarget(a[1]) ? 'back' : 'fwd'); break;
+      case 'setup-next': if (draft.lastStart) go('setupLengths'); break;
+      case 'setup-save': submitSetup(); go('setupDone'); break;
+      case 'step': onStep(a[1], +a[2]); break;
+      case 'cal': calMove(a[1], +a[2]); break;
+      case 'day': onDay(a[1], a[2]); break;
+      case 'flow': draft.flowOption = flowOptions()[+a[1]]; rerender(); break;
+      case 'eflow': if (!draft.updating) { draft.editFlow = flowOptions()[+a[1]]; rerender(); } break;
+      case 'update-save': onUpdateSave(); break;
+      case 'log-save': onLogSave(); break;
+      case 'sheet-log': draft.presetLogDate = a[1]; closeSheet(); go('log'); break;
+      case 'sheet-close': closeSheet(); break;
+      case 'demo-reset': demoReset(); break;
+    }
+  });
+
+  function isBackTarget(name) { return name === 'dashboard' && (current === 'history' || current === 'log' || current === 'update') || name === 'setupDate'; }
+
+  function goBack() {
+    var target = SCREENS[current] && SCREENS[current].nav;
+    if (target && target !== 'close') go(target, 'back');
+  }
+
+  function onStep(key, delta) {
+    if (draft.updating) return;
+    var isPeriod = key === 'periodLength' || key === 'logLength' || key === 'editLength';
+    var min = isPeriod ? cfg.minPeriodLength : cfg.minCycleLength;
+    var max = isPeriod ? cfg.maxPeriodLength : cfg.maxCycleLength;
+    var next = clamp(draft[key] + delta, min, max);
+    if (next === draft[key]) return;
+    draft[key] = next;
+    rerender();
+    var v = document.getElementById('val-' + key);
+    if (v && !reduceMotion) v.className = 'stepper__value bump';
+  }
+
+  function onDay(id, ds) {
+    if (id === 'setup') { draft.lastStart = ds; rerender(); return; }
+    if (id === 'log') { draft.logDate = ds; rerender(); return; }
+    if (id === 'update') { if (!draft.updating) { draft.editDate = ds; draft.editError = null; rerender(); } return; }
+    if (id === 'dash') openDaySheet(ds);
+  }
+
+  function onLogSave() {
+    if (!draft.logDate || !draft.flowOption) return;
+    if (submitLog()) go('logged');
+  }
+
+  /* ==================================================================
+     13. BOTTOM SHEET - day details on the dashboard calendar
+     ================================================================== */
+
+  var sheetEl = null, scrimEl = null, lastFocus = null;
+
+  function openDaySheet(ds) {
+    var mk = buildMarkers()[ds] || {};
+    var items = [];
+    if (mk.logged) items.push('<li><i class="dot dot--logged"></i>Logged period</li>');
+    if (mk.predicted) items.push('<li><i class="dot dot--predicted"></i>Predicted period (estimate)</li>');
+    if (mk.ovuWindow) items.push('<li><i class="dot dot--ovu-window"></i>Ovulation phase (estimate)</li>');
+    if (ds === todayStr()) items.push('<li><i class="dot dot--today"></i>Today</li>');
+    if (!items.length) items.push('<li class="small">Nothing recorded or predicted for this day.</li>');
+    var canLog = ds <= todayStr() && !session.logSubmitted;
+    var html = '<div class="sheet__grip" aria-hidden="true"></div>' +
+      '<h2 class="sheet__title" id="sheet-title">' + fmtA11y(ds) + '</h2><ul class="sheet__list">' + items.join('') + '</ul>' +
+      (canLog ? btn('Log period from this day', 'sheet-log:' + ds) : '') +
+      btn('Close', 'sheet-close', 'tonal');
+    lastFocus = document.activeElement;
+    scrimEl = document.createElement('div'); scrimEl.className = 'scrim'; scrimEl.setAttribute('data-action', 'sheet-close');
+    sheetEl = document.createElement('div'); sheetEl.className = 'sheet';
+    sheetEl.setAttribute('role', 'dialog'); sheetEl.setAttribute('aria-modal', 'true'); sheetEl.setAttribute('aria-labelledby', 'sheet-title');
+    sheetEl.innerHTML = html;
+    document.body.appendChild(scrimEl); document.body.appendChild(sheetEl);
+    sheetEl.offsetHeight;
+    scrimEl.className += ' is-open'; sheetEl.className += ' is-open';
+    var f = sheetEl.querySelector('button'); if (f) f.focus();
+    bindSheetSwipe(sheetEl);
+  }
+
+  function closeSheet(instant) {
+    if (!sheetEl) return;
+    var s = sheetEl, sc = scrimEl;
+    sheetEl = null; scrimEl = null;
+    if (instant || reduceMotion) { s.remove(); sc.remove(); return; }
+    s.style.transform = ''; s.className = 'sheet'; sc.className = 'scrim';
+    setTimeout(function () { s.remove(); sc.remove(); }, 260);
+    if (lastFocus && lastFocus.focus) lastFocus.focus();
+  }
+
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeSheet(); });
+
+  // Swipe-to-dismiss: drag the sheet down past 80px.
+  function bindSheetSwipe(el) {
+    var y0 = null, dy = 0;
+    el.addEventListener('touchstart', function (e) { y0 = e.touches[0].clientY; dy = 0; el.style.transition = 'none'; }, { passive: true });
+    el.addEventListener('touchmove', function (e) {
+      if (y0 === null) return;
+      dy = Math.max(0, e.touches[0].clientY - y0);
+      el.style.transform = 'translateY(' + dy + 'px)';
+    }, { passive: true });
+    el.addEventListener('touchend', function () {
+      el.style.transition = '';
+      if (dy > 80) closeSheet(); else el.style.transform = '';
+      y0 = null;
+    });
+  }
+
+  /* ==================================================================
+     14. SWIPE GESTURES - calendar months + screen steps
+     ================================================================== */
+
+  var touch = null;
+  viewport.addEventListener('touchstart', function (e) {
+    var t = e.touches[0];
+    var cal = e.target.closest ? e.target.closest('.cal') : null;
+    touch = { x: t.clientX, y: t.clientY, cal: cal ? cal.getAttribute('data-cal') : null, t: Date.now() };
+  }, { passive: true });
+  viewport.addEventListener('touchend', function (e) {
+    if (!touch) return;
+    var t = e.changedTouches[0];
+    var dx = t.clientX - touch.x, dy = t.clientY - touch.y;
+    var info = touch; touch = null;
+    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - info.t > 600) return;
+    if (info.cal) { calMove(info.cal, dx < 0 ? 1 : -1); return; }     // swipe months
+    var def = SCREENS[current];
+    if (dx < 0 && def.onSwipeLeft) def.onSwipeLeft();
+    if (dx > 0 && def.onSwipeRight) def.onSwipeRight();
+  });
+
+  /* ==================================================================
+     15. TOASTS, LOADER, ERRORS
+     ================================================================== */
+
+  function toast(msg, type) {
+    var box = document.getElementById('toasts');
+    var el = document.createElement('div');
+    el.className = 'toast' + (type === 'error' ? ' toast--error' : '');
+    el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    el.innerHTML = (type === 'error' ? ICON_ALERT : ICON_CHECK) + '<span>' + esc(msg) + '</span>';
+    box.appendChild(el);
+    var x0 = null;
+    function dismiss() { if (!el.parentNode) return; el.className += ' is-leaving'; setTimeout(function () { if (el.parentNode) el.remove(); }, 200); }
+    el.addEventListener('touchstart', function (e) { x0 = e.touches[0].clientX; }, { passive: true });
+    el.addEventListener('touchend', function (e) { if (x0 !== null && Math.abs(e.changedTouches[0].clientX - x0) > 60) dismiss(); x0 = null; });
+    el.addEventListener('click', dismiss);
+    setTimeout(dismiss, 3500);
+  }
+
+  function hideLoader() { var l = document.getElementById('loader'); if (l) l.remove(); }
+
+  // Failure screen. Users see ONE friendly, non-technical message and a
+  // Return button. Technical details go to the developer console and the
+  // app's LOG only - never on screen.
+  var errorInfo = null;   // { title, detail } of the current failure (for devs)
+  function showError(devTitle, err) {
+    var detail = err && err.message ? err.message : '';
+    errorInfo = { title: devTitle, detail: detail };
+    if (window.console && console.error) console.error('[Period Tracking] ' + devTitle + (detail ? ' - ' + detail : ''));
+    try { postToApp('LOG', { error: devTitle, detail: detail }); } catch (e) {}
+    hideLoader();
+    closeSheet(true);
+    current = 'error';
+    document.body.className = document.body.className.replace(/\s*bg-mauve/g, '');
+    headerEl.innerHTML = '<button class="header__btn" type="button" data-action="return" aria-label="Return">' + ICON_CLOSE + '</button>';
+    viewport.innerHTML = '<div class="screen screen--center"><div class="error-state" role="alert">' + ICON_ALERT +
+      '<h1 class="h2">Something went wrong</h1>' +
+      '<p class="body">This activity can\u2019t be opened right now. Please try again later.</p></div></div>';
+    actionsEl.innerHTML = btn('Return', 'return');
+  }
+
+  // Leave the activity after a failure. ERROR tells the Cogniss app to
+  // navigate away WITHOUT marking the activity complete (unlike QUIT).
+  var returned = false;
+  function returnToApp() {
+    if (returned) return;
+    returned = true;
+    var msg = errorInfo ? errorInfo.title : 'Period Tracking could not be opened';
+    postToApp('ERROR', { message: msg });
+  }
+
+  /* ---- Misc helpers ---- */
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function plainText(html) { if (!html) return ''; var d = document.createElement('div'); d.innerHTML = String(html); return (d.textContent || '').trim(); }
+
+  // Disable text selection + copying (CSS covers selection; this covers copy/context menu).
+  // (Text boxes are exempt so users can type, select and edit their notes.)
+  function isField(t) { return !!t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT'); }
+  document.addEventListener('copy', function (e) { if (!isField(e.target)) e.preventDefault(); });
+  document.addEventListener('cut', function (e) { if (!isField(e.target)) e.preventDefault(); });
+  document.addEventListener('selectstart', function (e) { if (!isField(e.target)) e.preventDefault(); });
+  document.addEventListener('contextmenu', function (e) { if (!isField(e.target)) e.preventDefault(); });
+
+  /* ==================================================================
+     16. DEMO MODE - realistic dummy data when not inside Cogniss.
+         No network, no loader: content renders immediately.
+     ================================================================== */
+
+  var DEMO_QUESTIONS = [
+    { _id: 'q_last', label: 'cycle_last_period_start', type: 'TEXT_RESPONSE', text: 'When did your last period start?', options: [] },
+    { _id: 'q_plen', label: 'cycle_period_length', type: 'NUMBER_RESPONSE', text: 'Period length', options: [] },
+    { _id: 'q_clen', label: 'cycle_length', type: 'NUMBER_RESPONSE', text: 'Cycle length', options: [] },
+    { _id: 'q_start', label: 'period_start_date', type: 'TEXT_RESPONSE', text: 'When did your recent period start?', options: [] },
+    { _id: 'q_flow', label: 'period_flow_rate', type: 'MULTICHOICE', text: 'Period flow rate', options: [
+      { _id: 'o_light', label: 'light', text: 'Light' },
+      { _id: 'o_medium', label: 'medium', text: 'Medium' },
+      { _id: 'o_heavy', label: 'heavy', text: 'Heavy' },
+      { _id: 'o_super', label: 'super_heavy', text: 'Super Heavy' }
+    ] },
+    { _id: 'q_llen', label: 'period_logged_length', type: 'NUMBER_RESPONSE', text: 'Period length', options: [] },
+    { _id: 'q_notes', label: 'period_notes', type: 'TEXT_RESPONSE', text: 'Symptoms/additional notes', options: [] }
+  ];
+
+  // Dummy history relative to today, so the dashboard always looks real.
+  var demoDB = null;
+  function buildDemoDB() {
+    var t = todayStr();
+    var starts = [-149, -120, -92, -63, -33, -2];     // ~29-day cycles; latest is in progress (shows Update)
+    var flows = ['o_medium', 'o_heavy', 'o_medium', 'o_light', 'o_super', 'o_medium'];
+    var lens = [5, 6, 4, 5, 6, 5];
+    var notes = ['', 'Cramps on day 1, took ibuprofen', '', 'Headache and low energy', '', 'Mild cramps, bloating'];
+    var db = [];
+    db.push({ question: 'q_last', text: addDays(t, -178), parentActivityResponse: 'ar_0' });
+    db.push({ question: 'q_plen', numberResponse: 5, parentActivityResponse: 'ar_0' });
+    db.push({ question: 'q_clen', numberResponse: 28, parentActivityResponse: 'ar_0' });
+    starts.forEach(function (s, i) {
+      // Clash example: an earlier submission 2 days before the latest
+      // period. The later submission (-18) wins, so -20 is dropped.
+      if (i === starts.length - 1) {
+        db.push({ question: 'q_start', text: addDays(t, s - 2), parentActivityResponse: 'ar_dup' });
+        db.push({ question: 'q_flow', option: 'o_light', parentActivityResponse: 'ar_dup' });
+        db.push({ question: 'q_llen', numberResponse: 3, parentActivityResponse: 'ar_dup' });
+      }
+      db.push({ question: 'q_start', text: addDays(t, s), parentActivityResponse: 'ar_' + (i + 1) });
+      db.push({ question: 'q_flow', option: flows[i], parentActivityResponse: 'ar_' + (i + 1) });
+      db.push({ question: 'q_llen', numberResponse: lens[i], parentActivityResponse: 'ar_' + (i + 1) });
+      db.push({ question: 'q_notes', text: notes[i], parentActivityResponse: 'ar_' + (i + 1) });
+    });
+    db.forEach(function (r, i) { r.id = 'qr_' + i; });
+    return db.reverse();   // newest first, like sort: '-date'
+  }
+
+  function demoRest(method, model_, data) {
+    if (model_ === 'QuestionResponse' && method === 'list') {
+      var items = (demoDB || []).filter(function (r) {
+        return (!data.question || r.question === data.question) && (!data.parentActivityResponse || r.parentActivityResponse === data.parentActivityResponse);
+      });
+      return syncPromise({ items: items, count: items.length });
+    }
+    if (model_ === 'QuestionResponse' && method === 'put') {
+      for (var i = 0; i < demoDB.length; i++) if (demoDB[i].id === data.id) {
+        for (var k in data) if (Object.prototype.hasOwnProperty.call(data, k)) demoDB[i][k] = data[k];
+        if (window.console) console.log('[demo] PUT QuestionResponse', data);
+        toast('Demo: updated record ' + data.id, 'success');
+        return syncPromise(demoDB[i]);
+      }
+      return Promise.reject(new Error('Record not found'));
+    }
+    return syncPromise({ items: [] });
+  }
+  // Resolves synchronously-ish so the demo paints with no loading state.
+  function syncPromise(v) { return Promise.resolve(v); }
+  function demoTheme() { return { colors: { primary: '#613CA8', dark: '#0A3C64', light: '#F5F5FB' }, activityHeader: { color: '#0A3C64' } }; }
+
+  var demoSaved = [], demoSavedTimer = null;
+  function demoOutbound(key, data) {
+    if (key === 'QUESTION_RESPONSE') {
+      var q = DEMO_QUESTIONS[data.index];
+      if (window.console) console.log('[demo] QUESTION_RESPONSE', q && q.label, data);
+      // Store it like the app would, so Update can find + edit it later.
+      if (q && demoDB) demoDB.unshift({ id: 'qr_s' + demoDB.length, question: q._id, text: data.text, value: data.value, numberResponse: data.numberResponse,
+        option: data.option ? data.option._id : undefined, parentActivityResponse: 'demo-ar' });
+      // One toast per submit action, listing every label that was saved.
+      demoSaved.push(q ? q.label : String(data.index));
+      clearTimeout(demoSavedTimer);
+      demoSavedTimer = setTimeout(function () { toast('Demo: saved ' + demoSaved.join(', '), 'success'); demoSaved = []; }, 50);
+    } else if (key === 'ERROR') {
+      toast('Demo: the app would leave the activity here (ERROR sent).', 'success');
+      returned = false;
+    } else if (key === 'QUIT') {
+      toast('Demo: the activity would close here (QUIT sent).', 'success');
+      session.quitSent = false;  // allow repeat clicks while previewing
+    }
+  }
+
+  function demoReset() {
+    document.getElementById('toasts').innerHTML = '';
+    demoDB = [];
+    model = { setupDone: false, lastPeriodStart: null, periodLength: cfg.defaultPeriodLength, cycleLength: cfg.defaultCycleLength, logs: [] };
+    session = { setupSubmitted: false, logSubmitted: false, quitSent: false };
+    draft = {};
+    calState = {};
+    go('welcome', 'fade');
+  }
+
+  function bootDemo() {
+    document.body.className += ' is-demo';
+    demoDB = buildDemoDB();
+    state = { API: 'demo', USER: { id: 'demo-user' }, AUTH: 'demo', ACTIVITY: { id: 'demo-activity' }, ACTIVITY_RESPONSE: { id: 'demo-ar', app: 'demo-app' }, QUESTIONS: DEMO_QUESTIONS };
+    started = true;
+    resolveQuestions();
+    applyTheme(demoTheme());
+    // Build the model synchronously from the demo DB (no promise wait = instant paint)
+    var byQ = function (id) { return demoDB.filter(function (r) { return r.question === id; }); };
+    buildModel([byQ('q_last'), byQ('q_plen'), byQ('q_clen'), byQ('q_start'), byQ('q_flow'), byQ('q_llen'), byQ('q_notes')]);
+    hideLoader();
+    route();
+  }
+
+  /* ==================================================================
+     17. BOOT
+     ================================================================== */
+
+  document.getElementById('version').innerHTML = (demoMode ? '<button type="button" class="demo-pill" data-action="demo-reset" aria-label="Demo mode: restart as a first-time user">Demo &middot; restart setup</button>' : '') + '<span>' + TEMPLATE_VERSION + '</span>';
+  if (demoMode) bootDemo();
+})();
+</script>
+</body>
+</html>
